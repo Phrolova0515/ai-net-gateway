@@ -33,20 +33,21 @@ type job struct {
 	Time    time.Time `json:"time"`
 }
 type gateway struct {
-	discover     discover
-	execute      execute
-	demo         bool
-	refreshMu    sync.Mutex
-	mu           sync.Mutex
-	devices      []Device
-	probe        probe
-	samples      map[Device]*quality
-	cancelProbes context.CancelFunc
-	grants       map[string]access
-	running      map[string]context.CancelFunc
-	history      []*job
-	seq          int
-	warning      string
+	discover       discover
+	execute        execute
+	demo           bool
+	refreshMu      sync.Mutex
+	mu             sync.Mutex
+	devices        []Device
+	probe          probe
+	samples        map[Device]*quality
+	cancelProbes   context.CancelFunc
+	pendingMeasure bool
+	grants         map[string]access
+	running        map[string]context.CancelFunc
+	history        []*job
+	seq            int
+	warning        string
 }
 
 func newGateway(demo bool) *gateway {
@@ -123,7 +124,8 @@ func (g *gateway) snapshot(agent bool) any {
 		}
 		row := entry{Device: d, access: a, Busy: g.running[d.ID] != nil, Supported: command(d.OS, "system") != ""}
 		if q := g.samples[d]; d.Online && q != nil && time.Since(q.Measured) < time.Minute {
-			row.Quality = q
+			copyQ := *q
+			row.Quality = &copyQ
 		}
 		devices = append(devices, row)
 	}
@@ -221,7 +223,7 @@ func (g *gateway) run(ctx context.Context, id, check, actor string) (job, error)
 		j.Status = "done"
 		if err != nil {
 			j.Status = "failed"
-			j.Output = fmt.Sprintf("%s\nSSH 执行失败 (%v)", output, err)
+			j.Output = fmt.Sprintf("%s\n执行失败 (%v)", output, err)
 		}
 	}
 	return *j, nil

@@ -39,7 +39,7 @@ import {
 } from './api'
 
 const ShellTerminal = defineAsyncComponent(() => import('./Terminal.vue'))
-const props = defineProps<{ embedded: boolean; paired: number }>()
+const props = defineProps<{ embedded: boolean; paired: string }>()
 defineEmits<{ forget: [device: Device] }>()
 const showTerminal = ref(false)
 watch(
@@ -71,14 +71,17 @@ const list = computed(() =>
 )
 const device = computed(() => list.value.find((d) => d.id === selected.value) || list.value[0])
 const latest = computed(() => state.value.jobs.find((j) => j.device === device.value?.id))
-const busy = computed(() => device.value?.busy || pending.value.has(device.value?.id))
-const login = computed(
-  () => 'ssh -F none -o StrictHostKeyChecking=yes -l ' + device.value.user + ' ' + device.value.ip,
+const busy = computed(() => device.value?.busy || (device.value ? pending.value.has(device.value.id) : false))
+const login = computed(() =>
+  device.value ? 'ssh -F none -o StrictHostKeyChecking=yes -l ' + device.value.user + ' ' + device.value.ip : '',
 )
 watch(
   () => device.value?.id,
-  (id) => {
+  (id, prev) => {
     if (id) selected.value = id
+    if (showTerminal.value && prev && state.value.devices.some((d) => d.id === prev && d.manual)) {
+      return
+    }
     showTerminal.value = false
     username.value = ''
     copied.value = ''
@@ -115,10 +118,12 @@ function notify(e: unknown) {
 }
 let revision = 0
 let polling = false
+let ticks = 0
 async function sync(action = 'state') {
   if (action === 'state' && (refreshing.value || polling || changing.value)) return
   const current = ++revision
   if (action === 'refresh') {
+    ticks = 0
     refreshing.value = true
     error.value = ''
   } else polling = true
@@ -137,6 +142,7 @@ async function sync(action = 'state') {
   }
 }
 async function control(action: string) {
+  if (!device.value) return
   changing.value = true
   error.value = ''
   revision++
@@ -150,6 +156,7 @@ async function control(action: string) {
   }
 }
 async function run() {
+  if (!device.value) return
   const id = device.value.id
   pending.value.add(id)
   error.value = ''
@@ -180,7 +187,7 @@ function onVisibilityChange() {
 onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange)
   sync('refresh')
-  let ticks = 0
+  ticks = 0
   timer = window.setInterval(() => {
     if (!document.hidden && !changing.value && !refreshing.value)
       sync(++ticks % 30 ? 'state' : 'refresh')
@@ -274,7 +281,7 @@ onUnmounted(() => {
             v-for="d in list"
             :key="d.id"
             class="row item"
-            :aria-pressed="device.id === d.id"
+            :aria-pressed="device?.id === d.id"
             @click="selected = d.id"
           >
             <span class="identity"
@@ -290,9 +297,9 @@ onUnmounted(() => {
             >
             <span class="connection" :title="sampleTitle(d)">
               <span :class="d.quality?.route">{{
-                !d.online ? '—' : d.quality ? routes[d.quality.route] : '测量中'
+                !d.online ? '—' : d.quality ? routes[d.quality.route] || d.quality.route : '测量中'
               }}</span>
-              <span>{{ latency(d.quality?.rttMs) }}</span>
+              <span>{{ d.online ? latency(d.quality?.rttMs) : '' }}</span>
             </span>
             <span class="grant" :class="{ waiting: !d.user, manual: d.manual }">{{
               !d.supported ? '不支持' : d.manual ? '人工接管' : d.user ? '已授权' : '待授权'

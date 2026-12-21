@@ -138,3 +138,64 @@ func TestTerminal(t *testing.T) {
 		t.Fatal("revocation must close the terminal immediately")
 	}
 }
+
+func TestTerminalKeyboardInteractive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := sshlib.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &sshlib.ServerConfig{
+		KeyboardInteractiveCallback: func(c sshlib.ConnMetadata, client sshlib.KeyboardInteractiveChallenge) (*sshlib.Permissions, error) {
+			answers, err := client(c.User(), "", []string{"Password: "}, []bool{false})
+			if err != nil || len(answers) != 1 || answers[0] != "fixture" {
+				return nil, errors.New("not authorized")
+			}
+			return nil, nil
+		},
+	}
+	cfg.AddHostKey(signer)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go echoSSH(ln, cfg)
+	g := newGateway(true)
+	if err := g.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d := g.devices[0]
+	if err := g.mode(d.ID, "manual", ""); err != nil {
+		t.Fatal(err)
+	}
+	l := &link{ctx: ctx, mesh: echoEndpoint{addr: ln.Addr().String()}, paired: map[string]Device{d.ID: d}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { l.terminalSession(w, r, g, "owner") }))
+	defer srv.Close()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {srv.URL}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	if err := wsjson.Write(ctx, c, terminalMessage{Token: "owner", User: "dev", Device: d.ID, Cols: 120, Rows: 40}); err != nil {
+		t.Fatal(err)
+	}
+	var msg struct {
+		Error, Fingerprint string
+		Ready              bool
+	}
+	if err := wsjson.Read(ctx, c, &msg); err != nil || msg.Fingerprint != sshlib.FingerprintSHA256(signer.PublicKey()) {
+		t.Fatal("host identity", err)
+	}
+	if err := wsjson.Write(ctx, c, terminalMessage{Confirm: msg.Fingerprint, Password: "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := wsjson.Read(ctx, c, &msg); err != nil || !msg.Ready {
+		t.Fatal("keyboard-interactive login failed", msg.Error, err)
+	}
+}

@@ -167,7 +167,7 @@ onUnmounted(() => clearInterval(timer))
   <App
     v-if="hasConsole && !editing"
     :embedded="data?.role === 'manager'"
-    :paired="data?.paired.length || 0"
+    :paired="data?.paired.map((d) => d.id).join(',') || ''"
     @forget="forget"
   >
     <button class="mode-settings" @click="settings"><Settings2 />切换模式</button>
@@ -185,7 +185,7 @@ onUnmounted(() => clearInterval(timer))
       <div class="tools">
         <button v-if="editing" @click="back"><ArrowLeft />返回{{ roles[data!.role] }}</button>
         <button v-else-if="data?.role" @click="settings"><Settings2 />切换模式</button>
-        <button v-else @click="post('/setup', { action: 'quit' })"><Power />退出</button>
+        <button v-else @click="post('/setup', { action: 'quit' }).catch(() => {})"><Power />退出</button>
       </div>
     </div>
     <main v-if="!data" class="empty">

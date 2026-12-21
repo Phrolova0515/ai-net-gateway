@@ -167,7 +167,7 @@ func launch(dir, path string, p profile, headless, agents bool) error {
 	address := "http://" + a.addr + "/#" + a.owner
 	if headless {
 		fmt.Println("AI Net · 私人管理链接", address)
-		ctx, done := signal.NotifyContext(context.Background(), os.Interrupt)
+		ctx, done := signal.NotifyContext(context.Background(), shutdownSignals()...)
 		defer done()
 		if initialNotice != "" {
 			fmt.Println(initialNotice)

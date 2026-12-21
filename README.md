@@ -32,7 +32,7 @@ AI Net 是一个跨网络管理开发板、电脑和服务器的桌面网关。
 
 `-headless` 启动本机控制台，管理链接含会话令牌，请妥善保管。监听地址为本机回环地址，7810 被占用时会自动选择空闲端口。`-live` 供已经部署外部 Tailscale 客户端且已核验 SSH 主机密钥的环境使用，走系统 OpenSSH。
 
-`-agents` 启用独立的 Agent 访问令牌。只把该令牌通过 `AINET_AGENT_TOKEN` 环境变量交给可信工具。`ainet devices` 列出可操作的设备，`ainet check <id> system` 运行检查，其他检查项为 `uptime` 和 `disk`。结果为 JSON。Agent 接口不提供交互终端或授权权限。尚未内置自动模型调度。
+`-agents` 启用独立的 Agent 访问令牌。只把该令牌通过 `AINET_AGENT_TOKEN` 环境变量交给可信工具。`ainet devices` 列出可操作的设备（控制台完成探测后可能附带可选的 `quality` 字段），`ainet check <id> system` 运行检查，其他检查项为 `uptime` 和 `disk`。结果为 JSON。Agent 接口不提供交互终端或授权权限。尚未内置自动模型调度。
 
 组网身份、模式和配对记录位于当前用户配置目录中的 AI Net 文件夹。授权与最近 100 条任务记录仅保存在进程内。请将设备返回的文本视为不可信输入。
 

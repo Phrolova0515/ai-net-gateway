@@ -84,3 +84,47 @@ func TestProbeLifecycle(t *testing.T) {
 		t.Fatal("stale result or redundant probe")
 	}
 }
+
+func TestPendingMeasureCoversNewDevice(t *testing.T) {
+	g := newGateway(false)
+	first := Device{ID: "board-1", Online: true}
+	second := Device{ID: "board-2", Online: true}
+	g.devices = []Device{first}
+	firstStarted := make(chan struct{}, 1)
+	secondDone := make(chan struct{}, 1)
+	release := make(chan struct{})
+	g.probe = func(ctx context.Context, d Device) quality {
+		if d.ID == first.ID {
+			select {
+			case firstStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		} else if d.ID == second.ID {
+			select {
+			case secondDone <- struct{}{}:
+			default:
+			}
+		}
+		return measured("direct", 5)
+	}
+	g.measure()
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first probe did not start")
+	}
+	g.mu.Lock()
+	g.devices = []Device{first, second}
+	g.mu.Unlock()
+	g.measure()
+	close(release)
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+		t.Fatal("pending measure did not probe newly appeared device")
+	}
+}

@@ -857,7 +857,7 @@ details[open] svg {
     font-size: 12px;
   }
   .item .offline + .connection {
-    visibility: hidden;
+    display: none;
   }
   .online,
   .grant,

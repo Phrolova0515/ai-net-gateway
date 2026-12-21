@@ -70,6 +70,7 @@ func (a *application) profileFile() string { return filepath.Join(a.dir, "profil
 func (a *application) stop() {
 	if g := a.gateway; g != nil {
 		g.mu.Lock()
+		g.pendingMeasure = false
 		if g.cancelProbes != nil {
 			g.cancelProbes()
 		}
@@ -148,10 +149,10 @@ func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 		}
 	}
 	a.mu.RLock()
-	defer a.mu.RUnlock()
 	result.profile = a.active
 	result.Message = a.notice
-	l := a.node
+	l, g := a.node, a.gateway
+	a.mu.RUnlock()
 	if l == nil {
 		return result, nil
 	}
@@ -163,12 +164,13 @@ func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 		err = l.pair(ctx, q.Code)
 	case "forget":
 		err = l.forget(q.ID)
-		if err == nil && a.gateway != nil {
-			a.gateway.refresh(ctx)
+		if err == nil && g != nil {
+			g.refresh(ctx)
 		}
 	case "cancel":
 		l.mu.Lock()
 		l.invite = ""
+		l.inviteFails = 0
 		l.mu.Unlock()
 	}
 	if err != nil {
@@ -214,7 +216,7 @@ func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/wake" {
 			token = a.wakeKey
 		}
-		if r.Method != "POST" || token == "" || r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("Content-Type") != "application/json" {
+		if r.Method != "POST" || !equalBearer(r.Header.Get("Authorization"), token) || r.Header.Get("Content-Type") != "application/json" {
 			http.Error(w, "请重新打开 AI Net。", 401)
 			return
 		}
@@ -245,13 +247,12 @@ func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api", "/terminal":
 		a.mu.RLock()
 		g, node := a.gateway, a.node
+		a.mu.RUnlock()
 		if g == nil {
-			a.mu.RUnlock()
 			http.Error(w, "请先选择管理端模式", 409)
 			return
 		}
 		if r.URL.Path == "/terminal" {
-			a.mu.RUnlock()
 			if node == nil {
 				http.NotFound(w, r)
 				return
@@ -259,7 +260,6 @@ func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			node.terminalSession(w, r, g, a.owner)
 			return
 		}
-		defer a.mu.RUnlock()
 		agent := a.agent
 		if g.demo {
 			agent = "demo-agent"

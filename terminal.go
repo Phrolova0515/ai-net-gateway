@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -22,9 +23,22 @@ func (l *link) forwardSSH() {
 		if err != nil {
 			return
 		}
+		if l.sshSem != nil {
+			select {
+			case l.sshSem <- struct{}{}:
+			default:
+				remote.Close()
+				continue
+			}
+		}
 		go func() {
+			if l.sshSem != nil {
+				defer func() { <-l.sshSem }()
+			}
 			defer remote.Close()
-			d, err := l.mesh.identify(l.ctx, remote.RemoteAddr().String())
+			idCtx, idCancel := context.WithTimeout(l.ctx, 5*time.Second)
+			d, err := l.mesh.identify(idCtx, remote.RemoteAddr().String())
+			idCancel()
 			if err != nil || !l.allowed(d) {
 				return
 			}
@@ -61,15 +75,42 @@ type terminalMessage struct {
 }
 
 type screen struct {
-	ctx context.Context
-	c   *websocket.Conn
+	ctx     context.Context
+	c       *websocket.Conn
+	mu      sync.Mutex
+	ready   bool
+	pending []byte
 }
 
-func (s screen) Write(p []byte) (int, error) {
+func (s *screen) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.ready {
+		if len(s.pending)+len(p) <= 65536 {
+			s.pending = append(s.pending, p...)
+		}
+		return len(p), nil
+	}
 	if err := s.c.Write(s.ctx, websocket.MessageBinary, p); err != nil {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+func (s *screen) start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := wsjson.Write(s.ctx, s.c, map[string]bool{"ready": true}); err != nil {
+		return err
+	}
+	if len(s.pending) > 0 {
+		if err := s.c.Write(s.ctx, websocket.MessageBinary, s.pending); err != nil {
+			return err
+		}
+		s.pending = nil
+	}
+	s.ready = true
+	return nil
 }
 func (l *link) terminalSession(w http.ResponseWriter, r *http.Request, g *gateway, owner string) {
 	if r.Header.Get("Origin") != "http://"+r.Host {
@@ -87,7 +128,7 @@ func (l *link) terminalSession(w http.ResponseWriter, r *http.Request, g *gatewa
 	timeout, end := context.WithTimeout(ctx, 10*time.Second)
 	defer end()
 	var hello terminalMessage
-	if wsjson.Read(timeout, c, &hello) != nil || hello.Token != owner || !username.MatchString(hello.User) {
+	if wsjson.Read(timeout, c, &hello) != nil || !equalSecret(hello.Token, owner) || !username.MatchString(hello.User) {
 		return
 	}
 	fail := func(s string) { wsjson.Write(ctx, c, map[string]string{"error": s}) }
@@ -125,7 +166,18 @@ func (l *link) terminalSession(w http.ResponseWriter, r *http.Request, g *gatewa
 			}
 			return nil
 		},
-		Auth: []sshlib.AuthMethod{sshlib.PasswordCallback(func() (string, error) { return response.Password, nil })}}
+		Auth: []sshlib.AuthMethod{
+			sshlib.PasswordCallback(func() (string, error) { return response.Password, nil }),
+			sshlib.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
+				if len(questions) == 0 {
+					return nil, nil
+				}
+				if len(questions) == 1 && response.Password != "" {
+					return []string{response.Password}, nil
+				}
+				return nil, errors.New("不支持多步交互认证")
+			}),
+		}}
 	raw, chans, reqs, err := sshlib.NewClientConn(conn, d.IP, cfg)
 	response = terminalMessage{}
 	if err != nil {
@@ -141,14 +193,19 @@ func (l *link) terminalSession(w http.ResponseWriter, r *http.Request, g *gatewa
 		return
 	}
 	defer shell.Close()
-	shell.Stdout = screen{ctx, c}
-	shell.Stderr = shell.Stdout
+	out := &screen{ctx: ctx, c: c}
+	shell.Stdout = out
+	shell.Stderr = out
+	cols, rows := 80, 24
+	if hello.Cols > 0 && hello.Cols < 1000 && hello.Rows > 0 && hello.Rows < 500 {
+		cols, rows = hello.Cols, hello.Rows
+	}
 	input, err := shell.StdinPipe()
-	if err != nil || shell.RequestPty("xterm-256color", 24, 80, sshlib.TerminalModes{}) != nil || shell.Shell() != nil {
+	if err != nil || shell.RequestPty("xterm-256color", rows, cols, sshlib.TerminalModes{}) != nil || shell.Shell() != nil {
 		fail("无法启动交互终端")
 		return
 	}
-	if wsjson.Write(ctx, c, map[string]bool{"ready": true}) != nil {
+	if out.start() != nil {
 		return
 	}
 	go func() { shell.Wait(); cancel() }()

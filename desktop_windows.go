@@ -24,6 +24,9 @@ func showError(err error) {
 func hideConsole(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 }
+func shutdownSignals() []os.Signal {
+	return []os.Signal{os.Interrupt}
+}
 func attachConsole() {
 	windows.NewLazySystemDLL("kernel32.dll").NewProc("AttachConsole").Call(0xffffffff)
 	for _, stream := range []struct {
@@ -64,13 +67,21 @@ func desktop(dir, address string, wake, quit <-chan struct{}) error {
 	screen := user32.NewProc("GetSystemMetrics")
 	width, _, _ := screen.Call(0)
 	height, _, _ := screen.Call(1)
+	winWidth, winHeight := uint(1280), uint(850)
+	if width > 0 {
+		winWidth = min(1280, max(uint(width)*93/100, 640))
+	}
+	if height > 0 {
+		winHeight = min(850, max(uint(height)*90/100, 480))
+	}
 	w := webview.NewWithOptions(webview.WebViewOptions{
 		DataPath: filepath.Join(dir, "webview"), AutoFocus: true,
-		WindowOptions: webview.WindowOptions{Title: "AI Net", Width: min(1280, uint(width)*93/100), Height: min(850, uint(height)*90/100), Center: true},
+		WindowOptions: webview.WindowOptions{Title: "AI Net", Width: winWidth, Height: winHeight, Center: true},
 	})
 	if w == nil {
 		return errors.New("无法打开 AI Net 窗口，请检查 WebView2 运行时。")
 	}
+	defer w.Destroy()
 	hwnd := uintptr(w.Window())
 	show := user32.NewProc("ShowWindow")
 	fg := user32.NewProc("SetForegroundWindow")
@@ -111,6 +122,7 @@ func desktop(dir, address string, wake, quit <-chan struct{}) error {
 				user32.NewProc("GetCursorPos").Call(uintptr(unsafe.Pointer(&point)))
 				fg.Call(hwnd)
 				selected, _, _ := user32.NewProc("TrackPopupMenu").Call(menu, 0x102, uintptr(point.X), uintptr(point.Y), 0, hwnd, 0)
+				user32.NewProc("PostMessageW").Call(hwnd, 0, 0, 0)
 				if selected == 1 {
 					raise()
 				} else if selected == 2 {
@@ -124,6 +136,7 @@ func desktop(dir, address string, wake, quit <-chan struct{}) error {
 	})
 	if ok, _, _ := com.NewProc("SetWindowSubclass").Call(hwnd, callback, 1, 0); ok != 0 {
 		hasTray = add()
+		defer com.NewProc("RemoveWindowSubclass").Call(hwnd, callback, 1)
 		defer trayFn.Call(2, uintptr(unsafe.Pointer(&tray)))
 	}
 	done := make(chan struct{})

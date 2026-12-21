@@ -59,21 +59,35 @@ func startNetwork(dir string, p profile) (*tailnet, error) {
 	return &tailnet{s, lc}, nil
 }
 
+func pickAddr(ips []netip.Addr) string {
+	var best netip.Addr
+	for _, a := range ips {
+		if a.IsValid() && a.Zone() == "" && a.IsGlobalUnicast() && !a.Is4In6() && (a.Is4() || !best.IsValid()) {
+			best = a
+		}
+	}
+	if !best.IsValid() {
+		return ""
+	}
+	return best.String()
+}
+
 func (t *tailnet) info(ctx context.Context) (networkInfo, []Device, error) {
 	st, err := t.local.Status(ctx)
 	if err != nil {
 		return networkInfo{}, nil, err
 	}
-	n := networkInfo{Stage: st.BackendState, Login: st.AuthURL}
-	if len(st.TailscaleIPs) > 0 {
-		n.IP = st.TailscaleIPs[0].String()
-	}
+	n := networkInfo{Stage: st.BackendState, Login: st.AuthURL, IP: pickAddr(st.TailscaleIPs)}
 	var devices []Device
 	for _, p := range st.Peer {
-		if p == nil || p.ID == "" || len(p.TailscaleIPs) == 0 || p.Expired {
+		if p == nil || p.ID == "" || p.Expired {
 			continue
 		}
-		devices = append(devices, Device{string(p.ID), p.HostName, p.OS, p.TailscaleIPs[0].String(), p.Online})
+		ip := pickAddr(p.TailscaleIPs)
+		if ip == "" {
+			continue
+		}
+		devices = append(devices, Device{string(p.ID), p.HostName, p.OS, ip, p.Online})
 	}
 	return n, devices, nil
 }
@@ -82,9 +96,31 @@ func (t *tailnet) identify(ctx context.Context, addr string) (Device, error) {
 	if err != nil || w.Node == nil || w.Node.StableID == "" || !w.Node.Hostinfo.Valid() {
 		return Device{}, errors.New("无法核实对端身份")
 	}
-	ip, _, err := net.SplitHostPort(addr)
+	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return Device{}, err
+	}
+	remoteIP, err := netip.ParseAddr(host)
+	if err != nil {
+		return Device{}, err
+	}
+	var addrs []netip.Addr
+	matched := false
+	for _, pfx := range w.Node.Addresses {
+		a := pfx.Addr()
+		if a == remoteIP {
+			matched = true
+		}
+		addrs = append(addrs, a)
+	}
+	ip := remoteIP.String()
+	if len(addrs) > 0 {
+		if !matched {
+			return Device{}, errors.New("无法核实对端地址")
+		}
+		if primary := pickAddr(addrs); primary != "" {
+			ip = primary
+		}
 	}
 	return Device{string(w.Node.StableID), strings.TrimSuffix(w.Node.Name, "."), w.Node.Hostinfo.OS(), ip, true}, nil
 }
@@ -131,25 +167,41 @@ func loadJSON(path string, v any) error {
 	return json.Unmarshal(data, v)
 }
 
-const peerPort = "17810"
-const terminalPort = "17811"
+const (
+	peerPort          = "17810"
+	terminalPort      = "17811"
+	maxDeviceChecks   = 4
+	maxSSHForwards    = 8
+	maxInviteFailures = 5
+)
 
 type link struct {
 	profile
-	mesh       mesh
-	path       string
-	mu         sync.Mutex
-	paired     map[string]Device
-	invite     string
-	expires    time.Time
-	httpServer *http.Server
-	terminal   net.Listener
-	ctx        context.Context
-	cancel     context.CancelFunc
+	mesh        mesh
+	path        string
+	mu          sync.Mutex
+	paired      map[string]Device
+	pairing     bool
+	invite      string
+	inviteFails int
+	expires     time.Time
+	checkSem    chan struct{}
+	sshSem      chan struct{}
+	httpServer  *http.Server
+	terminal    net.Listener
+	ctx         context.Context
+	cancel      context.CancelFunc
 }
 
 func newLink(p profile, m mesh, path string) (*link, error) {
-	l := &link{profile: p, mesh: m, path: path, paired: map[string]Device{}}
+	l := &link{
+		profile:  p,
+		mesh:     m,
+		path:     path,
+		paired:   map[string]Device{},
+		checkSem: make(chan struct{}, maxDeviceChecks),
+		sshSem:   make(chan struct{}, maxSSHForwards),
+	}
 	if err := loadJSON(path, &l.paired); err != nil {
 		return nil, err
 	}
@@ -243,6 +295,7 @@ func (l *link) issue(ctx context.Context) (string, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.invite = rand.Text()
+	l.inviteFails = 0
 	l.expires = time.Now().Add(10 * time.Minute)
 	return n.IP + "/" + l.invite, nil
 }
@@ -270,7 +323,14 @@ func (l *link) peerRequest(w http.ResponseWriter, r *http.Request) {
 	if l.Role == "manager" {
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		if msg.Code == "" || msg.Code != l.invite || !time.Now().Before(l.expires) {
+		if !equalSecret(msg.Code, l.invite) || !time.Now().Before(l.expires) {
+			if l.invite != "" {
+				l.inviteFails++
+				if l.inviteFails >= maxInviteFailures {
+					l.invite = ""
+					l.inviteFails = 0
+				}
+			}
 			http.Error(w, "配对码无效或已过期", 403)
 			return
 		}
@@ -279,6 +339,8 @@ func (l *link) peerRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		l.invite = ""
+		l.inviteFails = 0
+		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(peerResult{})
 		return
 	}
@@ -286,11 +348,21 @@ func (l *link) peerRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "设备未授权", 403)
 		return
 	}
+	if l.checkSem != nil {
+		select {
+		case l.checkSem <- struct{}{}:
+			defer func() { <-l.checkSem }()
+		default:
+			http.Error(w, "设备正忙，请稍后重试", 429)
+			return
+		}
+	}
 	out, err := localCheck(r.Context(), msg.Check)
 	result := peerResult{Output: out}
 	if err != nil {
 		result.Error = err.Error()
 	}
+	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(result)
 }
 
@@ -333,19 +405,42 @@ func (l *link) pair(ctx context.Context, code string) error {
 		return err
 	}
 	l.mu.Lock()
+	if len(l.paired) > 0 {
+		l.mu.Unlock()
+		return errors.New("请先解除已有配对")
+	}
+	if l.pairing {
+		l.mu.Unlock()
+		return errors.New("正在配对中，请稍候")
+	}
+	l.pairing = true
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		l.pairing = false
+		l.mu.Unlock()
+	}()
+	var target Device
+	found := false
+	for _, p := range peers {
+		if p.IP == addr.String() && p.Online {
+			target = p
+			found = true
+			break
+		}
+	}
+	if !found {
+		return errors.New("当前网络中没有找到在线的管理端")
+	}
+	if _, err := l.call(ctx, target, peerMessage{Code: secret}); err != nil {
+		return err
+	}
+	l.mu.Lock()
 	defer l.mu.Unlock()
 	if len(l.paired) > 0 {
 		return errors.New("请先解除已有配对")
 	}
-	for _, p := range peers {
-		if p.IP == addr.String() && p.Online {
-			if _, err := l.call(ctx, p, peerMessage{Code: secret}); err != nil {
-				return err
-			}
-			return l.update(p, false)
-		}
-	}
-	return errors.New("当前网络中没有找到在线的管理端")
+	return l.update(target, false)
 }
 
 func (l *link) execute(ctx context.Context, d Device, user, cmd string) (string, error) {

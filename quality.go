@@ -62,12 +62,14 @@ func networkProbe(client *local.Client) probe {
 		q := ping()
 		// An initial relay reply may arrive before the peers establish a direct path.
 		if q.Route == "derp" || q.Route == "peer-relay" {
-			select {
-			case <-ctx.Done():
-				return q
-			case <-time.After(time.Second):
-				if next := ping(); next.RTT != nil {
-					return next
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 1500*time.Millisecond {
+				select {
+				case <-ctx.Done():
+					return q
+				case <-time.After(time.Second):
+					if next := ping(); next.RTT != nil {
+						return next
+					}
 				}
 			}
 		}
@@ -95,8 +97,10 @@ func (g *gateway) measure() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.cancelProbes != nil {
+		g.pendingMeasure = true
 		return
 	}
+	g.pendingMeasure = false
 	var queue []Device
 	for _, d := range g.devices {
 		if !d.Online {
@@ -109,7 +113,7 @@ func (g *gateway) measure() {
 		}
 		queue = append(queue, d)
 	}
-	if len(queue) == 0 {
+	if len(queue) == 0 || g.probe == nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -143,9 +147,15 @@ func (g *gateway) measure() {
 	}
 	go func() {
 		wg.Wait()
+		stopped := ctx.Err() != nil
 		cancel()
 		g.mu.Lock()
 		g.cancelProbes = nil
+		rerun := g.pendingMeasure && !stopped
+		g.pendingMeasure = false
 		g.mu.Unlock()
+		if rerun {
+			g.measure()
+		}
 	}()
 }

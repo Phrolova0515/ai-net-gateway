@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -145,4 +146,48 @@ func TestLocalUI(t *testing.T) {
 	send("/setup", "private", `{"action":"choose","role":"device","name":"test","control":"http://invalid"}`, 409)
 	send("/setup", "private", `{"action":"choose","role":""}`, 200)
 	send("/api", "private", `{"action":"refresh"}`, 409)
+}
+
+func TestPickAddrPrefersIPv4(t *testing.T) {
+	got := pickAddr([]netip.Addr{
+		netip.MustParseAddr("fd7a:115c:a1e0::1"),
+		netip.MustParseAddr("127.0.0.1"),
+		netip.MustParseAddr("100.64.0.9"),
+	})
+	if got != "100.64.0.9" {
+		t.Fatalf("want 100.64.0.9, got %q", got)
+	}
+	v6Only := pickAddr([]netip.Addr{netip.MustParseAddr("fd7a:115c:a1e0::2")})
+	if v6Only != "fd7a:115c:a1e0::2" {
+		t.Fatalf("want IPv6 fallback, got %q", v6Only)
+	}
+}
+
+type stubMesh struct {
+	mesh
+	peer Device
+}
+
+func (s stubMesh) identify(context.Context, string) (Device, error) { return s.peer, nil }
+
+func TestInviteInvalidatedAfterFailures(t *testing.T) {
+	l := &link{
+		profile: profile{Role: "manager"},
+		mesh:    stubMesh{peer: Device{ID: "peer-1", IP: "100.64.0.2", Online: true}},
+		paired:  map[string]Device{},
+		invite:  "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+		expires: time.Now().Add(time.Minute),
+	}
+	for range maxInviteFailures {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "http://ainet.internal/", strings.NewReader(`{"code":"WRONG"}`))
+		r.RemoteAddr = "100.64.0.2:12345"
+		l.peerRequest(w, r)
+		if w.Code != 403 {
+			t.Fatalf("want 403, got %d", w.Code)
+		}
+	}
+	if l.invite != "" {
+		t.Fatal("invite code should be cleared after repeated failures")
+	}
 }

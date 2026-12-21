@@ -20,9 +20,9 @@ func command(os, check string) string {
 		return map[string]string{"system": "uname -smr", "uptime": "uptime", "disk": "df -h /"}[check]
 	case "windows":
 		return map[string]string{
-			"system": `powershell.exe -NoProfile -NonInteractive -Command "[System.Environment]::OSVersion.VersionString"`,
-			"uptime": `powershell.exe -NoProfile -NonInteractive -Command "New-TimeSpan -Start (Get-CimInstance Win32_OperatingSystem).LastBootUpTime | Select-Object Days,Hours,Minutes"`,
-			"disk":   `powershell.exe -NoProfile -NonInteractive -Command "Get-PSDrive -Name C | Select-Object Used,Free"`,
+			"system": `powershell.exe -NoProfile -NonInteractive -Command "[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); [System.Environment]::OSVersion.VersionString"`,
+			"uptime": `powershell.exe -NoProfile -NonInteractive -Command "[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); New-TimeSpan -Start (Get-CimInstance Win32_OperatingSystem).LastBootUpTime | Select-Object Days,Hours,Minutes"`,
+			"disk":   `powershell.exe -NoProfile -NonInteractive -Command "[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':')) | Select-Object Used,Free"`,
 		}[check]
 	}
 	return ""
@@ -63,7 +63,7 @@ func localCheck(parent context.Context, check string) (string, error) {
 	}
 	if runtime.GOOS == "windows" {
 		_, script, _ := strings.Cut(cmd, "-Command ")
-		script = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); $ErrorActionPreference='Stop'; " + strings.Trim(script, "\"")
+		script = "$ErrorActionPreference='Stop'; " + strings.Trim(script, "\"")
 		return capture(exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script))
 	}
 	parts := strings.Fields(cmd)

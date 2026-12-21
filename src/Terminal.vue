@@ -15,36 +15,59 @@ const fingerprint = ref('')
 const failure = ref('')
 const busy = ref(false)
 const ready = ref(false)
-let ws: WebSocket
+let ws: WebSocket | undefined
 const term = new Terminal({ fontSize: 14, theme: { background: '#141c30' } })
 const fit = new FitAddon()
 term.loadAddon(fit)
 const resize = new ResizeObserver(() => {
   if (ready.value) fit.fit()
 })
+function send(payload: object) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload))
+  }
+}
+function reset() {
+  ws?.close()
+  ws = undefined
+  failure.value = ''
+  fingerprint.value = ''
+  password.value = ''
+  busy.value = false
+  ready.value = false
+}
 onMounted(() => {
   modal.value!.showModal()
   term.open(screen.value!)
   resize.observe(screen.value!)
   term.onData((input) => {
-    if (ready.value) ws.send(JSON.stringify({ input }))
+    if (ready.value) send({ input })
   })
   term.onResize(({ cols, rows }) => {
-    if (ready.value) ws.send(JSON.stringify({ cols, rows }))
+    if (ready.value) send({ cols, rows })
   })
 })
 function connect() {
   if (busy.value) return
   busy.value = true
+  failure.value = ''
   if (fingerprint.value) {
-    ws.send(JSON.stringify({ confirm: fingerprint.value, password: password.value }))
+    send({ confirm: fingerprint.value, password: password.value })
     password.value = ''
     return
   }
   ws = new WebSocket('ws://' + location.host + '/terminal')
   ws.binaryType = 'arraybuffer'
-  ws.onopen = () =>
-    ws.send(JSON.stringify({ token: ownerKey(), device: props.device.id, user: user.value }))
+  ws.onopen = () => {
+    const dims = fit.proposeDimensions()
+    send({
+      token: ownerKey(),
+      device: props.device.id,
+      user: user.value,
+      cols: dims?.cols || 0,
+      rows: dims?.rows || 0,
+    })
+  }
   ws.onmessage = (e) => {
     if (e.data instanceof ArrayBuffer) {
       term.write(new Uint8Array(e.data))
@@ -63,6 +86,7 @@ function connect() {
     }
   }
   ws.onclose = () => {
+    busy.value = false
     failure.value ||= ready.value ? '终端会话已结束。' : '连接已关闭，请检查设备端设置后重试。'
     ready.value = false
   }
@@ -79,7 +103,10 @@ onUnmounted(() => {
       <h2>SSH · {{ device.name }}</h2>
       <button aria-label="关闭终端" @click="modal?.close()"><X /></button>
     </div>
-    <div v-if="failure" class="alert">{{ failure }}</div>
+    <div v-if="failure" class="enrollment">
+      <div class="alert">{{ failure }}</div>
+      <button class="outline" type="button" @click="reset">重新连接</button>
+    </div>
     <form v-else-if="!ready" class="enrollment" @submit.prevent="connect">
       <label v-if="!fingerprint"
         >设备 SSH 用户名<input

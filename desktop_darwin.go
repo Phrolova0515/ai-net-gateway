@@ -8,12 +8,21 @@ import (
 	"structs"
 )
 
+type point struct {
+	_    structs.HostLayout
+	X, Y float64
+}
+
 type rect struct {
 	_                   structs.HostLayout
 	X, Y, Width, Height float64
 }
 
-var sel = objc.RegisterName
+var (
+	sel        = objc.RegisterName
+	darwinOpen func()
+	darwinExit func()
+)
 
 func class(name string) objc.ID { return objc.ID(objc.GetClass(name)) }
 func str(s string) objc.ID      { return class("NSString").Send(sel("stringWithUTF8String:"), s) }
@@ -51,17 +60,31 @@ func desktop(dir, address string, wake, quit <-chan struct{}) error {
 	win.Send(sel("setContentView:"), web)
 	url := class("NSURL").Send(sel("URLWithString:"), str(address))
 	web.Send(sel("loadRequest:"), class("NSURLRequest").Send(sel("requestWithURL:"), url))
-	open := func() {
+	darwinOpen = func() {
 		win.Send(sel("makeKeyAndOrderFront:"), objc.ID(0))
 		app.Send(sel("activateIgnoringOtherApps:"), true)
 	}
-	delegate, err := objc.RegisterClass("AINetDelegate", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
-		{Cmd: sel("show:"), Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) { open() }},
-		{Cmd: sel("exit:"), Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) { app.Send(sel("stop:"), objc.ID(0)) }},
-		{Cmd: sel("applicationShouldHandleReopen:hasVisibleWindows:"), Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID, _ bool) bool { open(); return true }},
-	})
-	if err != nil {
-		return err
+	darwinExit = func() {
+		app.Send(sel("stop:"), objc.ID(0))
+		ev := class("NSEvent").Send(
+			sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+			15, point{}, 0, float64(0), 0, objc.ID(0), 0, 0, 0,
+		)
+		if ev != 0 {
+			app.Send(sel("postEvent:atStart:"), ev, true)
+		}
+	}
+	delegate := objc.GetClass("AINetDelegate")
+	if delegate == 0 {
+		var err error
+		delegate, err = objc.RegisterClass("AINetDelegate", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
+			{Cmd: sel("show:"), Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) { darwinOpen() }},
+			{Cmd: sel("exit:"), Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) { darwinExit() }},
+			{Cmd: sel("applicationShouldHandleReopen:hasVisibleWindows:"), Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID, _ bool) bool { darwinOpen(); return true }},
+		})
+		if err != nil {
+			return err
+		}
 	}
 	target := objc.ID(delegate).Send(sel("new"))
 	app.Send(sel("setDelegate:"), target)
@@ -84,7 +107,9 @@ func desktop(dir, address string, wake, quit <-chan struct{}) error {
 	status := class("NSStatusBar").Send(sel("systemStatusBar")).Send(sel("statusItemWithLength:"), float64(-1))
 	status.Send(sel("button")).Send(sel("setTitle:"), str("AI Net"))
 	status.Send(sel("setMenu:"), menu.Send(sel("copy")))
-	open()
+	darwinOpen()
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
 		for {
 			action := "show:"
@@ -92,6 +117,8 @@ func desktop(dir, address string, wake, quit <-chan struct{}) error {
 			case <-wake:
 			case <-quit:
 				action = "exit:"
+			case <-done:
+				return
 			}
 			target.Send(sel("performSelectorOnMainThread:withObject:waitUntilDone:"), sel(action), objc.ID(0), false)
 			if action == "exit:" {

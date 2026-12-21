@@ -1,11 +1,24 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
 )
+
+func equalSecret(got, want string) bool {
+	return want != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+func equalBearer(header, token string) bool {
+	if token == "" {
+		return false
+	}
+	got, ok := strings.CutPrefix(header, "Bearer ")
+	return ok && equalSecret(got, token)
+}
 
 type request struct {
 	Action string `json:"action"`
@@ -33,8 +46,8 @@ func handler(g *gateway, host, owner, agent string, files http.Handler) http.Han
 			return
 		}
 		key := r.Header.Get("Authorization")
-		isAgent := agent != "" && key == "Bearer "+agent
-		if !isAgent && (owner == "" || key != "Bearer "+owner) {
+		isAgent := equalBearer(key, agent)
+		if !isAgent && !equalBearer(key, owner) {
 			http.Error(w, "请使用启动时显示的完整链接打开管理台。", 401)
 			return
 		}
