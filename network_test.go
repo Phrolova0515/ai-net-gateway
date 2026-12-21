@@ -40,7 +40,7 @@ func TestTwoNodes(t *testing.T) {
 			m.close()
 			t.Fatal(err)
 		}
-		if _, err := m.(*tailnet).server.Up(ctx); err != nil {
+		if _, err := m.server.Up(ctx); err != nil {
 			node.close()
 			t.Fatal(err)
 		}
@@ -83,6 +83,13 @@ func TestTwoNodes(t *testing.T) {
 		t.Fatal(g.devices, err)
 	}
 	d := g.devices[0]
+	probeCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+	q := networkProbe(manager.mesh.(*tailnet).local)(probeCtx, d)
+	stop()
+	if q.RTT == nil || *q.RTT < 0 || (q.Route != "direct" && q.Route != "derp" && q.Route != "peer-relay") {
+		t.Fatalf("unexpected network sample %+v", q)
+	}
+	t.Logf("%s %.2f ms", q.Route, *q.RTT)
 	if err := g.mode(d.ID, "grant", "local"); err != nil {
 		t.Fatal(err, d)
 	}

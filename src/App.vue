@@ -27,7 +27,16 @@ import {
   Radio,
   Unplug,
 } from '@lucide/vue'
-import { api, checks, statuses, type Check as CheckType, type State, type Device, type Job } from './api'
+import {
+  api,
+  checks,
+  routes,
+  statuses,
+  type Check as CheckType,
+  type State,
+  type Device,
+  type Job,
+} from './api'
 
 const ShellTerminal = defineAsyncComponent(() => import('./Terminal.vue'))
 const props = defineProps<{ embedded: boolean; paired: number }>()
@@ -88,6 +97,18 @@ function icon(d: Device) {
   if (/server/i.test(d.name)) return Server
   if (/rk3588|jetson|raspberry/i.test(d.name)) return Cpu
   return Monitor
+}
+function latency(ms?: number) {
+  if (ms == null) return '—'
+  return ms < 1 ? '<1 ms' : Math.round(ms) + ' ms'
+}
+function sampleTitle(d: Device) {
+  const q = d.quality
+  if (!q) return
+  const time = new Date(q.measuredAt).toLocaleTimeString('zh-CN', { hour12: false })
+  return [state.value.demo ? '模拟数据' : '最近探测', time, q.region?.toUpperCase()]
+    .filter(Boolean)
+    .join(' · ')
 }
 function notify(e: unknown) {
   error.value = e instanceof TypeError ? '连接中断，请检查本机网关。' : String((e as Error).message)
@@ -153,7 +174,11 @@ async function copy(key: string, content: string) {
   }
 }
 let timer: number
+function onVisibilityChange() {
+  if (!document.hidden && !changing.value && !refreshing.value) sync('refresh')
+}
 onMounted(() => {
+  document.addEventListener('visibilitychange', onVisibilityChange)
   sync('refresh')
   let ticks = 0
   timer = window.setInterval(() => {
@@ -161,7 +186,10 @@ onMounted(() => {
       sync(++ticks % 30 ? 'state' : 'refresh')
   }, 1000)
 })
-onUnmounted(() => clearInterval(timer))
+onUnmounted(() => {
+  clearInterval(timer)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+})
 </script>
 
 <template>
@@ -237,7 +265,9 @@ onUnmounted(() => clearInterval(timer))
           /></label>
         </div>
         <div class="row labels">
-          <span>设备名称</span><span>虚拟 IP</span><span>组网状态</span><span>控制权限</span>
+          <span>设备名称</span><span class="ip-label">虚拟 IP</span><span>状态</span>
+          <span class="connection"><span>连接方式</span><span>延迟</span></span>
+          <span>控制权限</span>
         </div>
         <div class="rows">
           <button
@@ -258,6 +288,12 @@ onUnmounted(() => clearInterval(timer))
             <span class="online" :class="{ offline: !d.online }"
               ><b />{{ d.online ? '在线' : '离线' }}</span
             >
+            <span class="connection" :title="sampleTitle(d)">
+              <span :class="d.quality?.route">{{
+                !d.online ? '—' : d.quality ? routes[d.quality.route] : '测量中'
+              }}</span>
+              <span>{{ latency(d.quality?.rttMs) }}</span>
+            </span>
             <span class="grant" :class="{ waiting: !d.user, manual: d.manual }">{{
               !d.supported ? '不支持' : d.manual ? '人工接管' : d.user ? '已授权' : '待授权'
             }}</span>

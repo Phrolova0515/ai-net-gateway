@@ -55,7 +55,9 @@ func handler(g *gateway, host, owner, agent string, files http.Handler) http.Han
 		switch req.Action {
 		case "state":
 		case "refresh":
-			g.refresh(ctx)
+			if g.refresh(ctx) == nil && !isAgent {
+				g.measure()
+			}
 		case "run":
 			actor := "控制台"
 			if isAgent {

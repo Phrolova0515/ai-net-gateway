@@ -97,7 +97,7 @@ func TestGatewayAuthorization(t *testing.T) {
 	post("", "", refresh, 401)
 	post("admin", "https://other.invalid", refresh, 403)
 	post("admin", "", `{"action":"run","command":"id"}`, 400)
-	if s := post("reader", "", refresh, 200); strings.Contains(s, "jetson") || !strings.Contains(s, "rk3588") {
+	if s := post("reader", "", refresh, 200); strings.Contains(s, "jetson") || !strings.Contains(s, "rk3588") || strings.Contains(s, "quality") {
 		t.Fatal(s)
 	}
 	grant := `{"action":"grant","device":"jetson","user":"dev"}`
@@ -120,6 +120,8 @@ func TestGatewayAuthorization(t *testing.T) {
 	}
 	if s := post("admin", "", refresh, 200); !strings.Contains(s, "sample output") {
 		t.Fatal("no result")
+	} else if strings.Count(s, `"rttMs"`) != 4 || !strings.Contains(s, `"route":"derp"`) {
+		t.Fatal("missing demo network measurements", s)
 	}
 	post("admin", "", `{"action":"revoke","device":"jetson"}`, 200)
 	post("reader", "", run, 409)

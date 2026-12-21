@@ -70,6 +70,9 @@ func (a *application) profileFile() string { return filepath.Join(a.dir, "profil
 func (a *application) stop() {
 	if g := a.gateway; g != nil {
 		g.mu.Lock()
+		if g.cancelProbes != nil {
+			g.cancelProbes()
+		}
 		for id := range g.running {
 			g.stop(id)
 		}
@@ -121,6 +124,7 @@ func (a *application) selectMode(p profile) error {
 			a.gateway = newGateway(false)
 			a.gateway.discover = l.discover
 			a.gateway.execute = l.execute
+			a.gateway.probe = networkProbe(m.local)
 		}
 	}
 	a.active = p

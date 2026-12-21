@@ -310,7 +310,10 @@ select {
 }
 .row {
   display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr) minmax(70px, 0.72fr) minmax(72px, 0.65fr) 16px;
+  grid-template-columns: minmax(0, 1.6fr) minmax(108px, 1.05fr) minmax(54px, 0.53fr) minmax(
+      145px,
+      1.32fr
+    ) minmax(70px, 0.62fr) 16px;
   gap: 8px;
   padding: 0 23px;
   width: 100%;
@@ -389,6 +392,30 @@ small {
 }
 .row code {
   color: #4b5872;
+}
+.connection {
+  display: grid;
+  grid-template-columns: 55% 45%;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.item .connection {
+  font-size: 13px;
+  color: var(--dim);
+}
+.connection .direct {
+  color: #167d60;
+}
+.connection .derp,
+.connection .peer-relay {
+  color: #925716;
+}
+.connection .timeout,
+.connection .unavailable {
+  color: #ad4237;
+}
+.connection :is(.direct, .derp, .peer-relay, .unknown) + span {
+  color: #36425c;
 }
 .online {
   color: #167d60;
@@ -702,6 +729,27 @@ details[open] svg {
     padding: 20px;
   }
 }
+@media (min-width: 921px) and (max-width: 1150px), (min-width: 681px) and (max-width: 760px) {
+  .row {
+    grid-template-columns: minmax(0, 1fr) 54px 145px 68px 14px;
+  }
+  .ip-label,
+  .identity small {
+    display: none;
+  }
+  .item .identity,
+  .item code {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .identity strong {
+    margin-bottom: 20px;
+  }
+  .item code {
+    margin: 22px 0 0 47px;
+    font-size: 12px;
+  }
+}
 @media (max-width: 680px) {
   .bar {
     height: auto;
@@ -763,10 +811,17 @@ details[open] svg {
   .labels {
     display: none;
   }
+  .rows {
+    max-height: 352px;
+  }
+  .item {
+    height: auto;
+    min-height: 88px;
+  }
   .row {
     grid-template-columns: minmax(0, 1fr) 54px 67px 13px;
-    grid-template-rows: auto auto;
-    gap: 0 5px;
+    grid-template-rows: auto auto auto;
+    gap: 3px 5px;
     border-top: 1px solid var(--edge);
     padding: 10px 12px;
   }
@@ -792,6 +847,17 @@ details[open] svg {
     padding-left: 38px;
     font-size: 12px;
     align-self: start;
+  }
+  .item .connection {
+    grid-column: 1/-1;
+    grid-row: 3;
+    display: flex;
+    gap: 12px;
+    padding-left: 38px;
+    font-size: 12px;
+  }
+  .item .offline + .connection {
+    visibility: hidden;
   }
   .online,
   .grant,

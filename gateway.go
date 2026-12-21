@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"tailscale.com/client/local"
 )
 
 type access struct {
@@ -15,8 +17,9 @@ type access struct {
 type entry struct {
 	Device
 	access
-	Busy      bool `json:"busy"`
-	Supported bool `json:"supported"`
+	Busy      bool     `json:"busy"`
+	Supported bool     `json:"supported"`
+	Quality   *quality `json:"quality,omitempty"`
 }
 type job struct {
 	Seq     int       `json:"seq"`
@@ -30,21 +33,28 @@ type job struct {
 	Time    time.Time `json:"time"`
 }
 type gateway struct {
-	discover  discover
-	execute   execute
-	demo      bool
-	refreshMu sync.Mutex
-	mu        sync.Mutex
-	devices   []Device
-	grants    map[string]access
-	running   map[string]context.CancelFunc
-	history   []*job
-	seq       int
-	warning   string
+	discover     discover
+	execute      execute
+	demo         bool
+	refreshMu    sync.Mutex
+	mu           sync.Mutex
+	devices      []Device
+	probe        probe
+	samples      map[Device]*quality
+	cancelProbes context.CancelFunc
+	grants       map[string]access
+	running      map[string]context.CancelFunc
+	history      []*job
+	seq          int
+	warning      string
 }
 
 func newGateway(demo bool) *gateway {
-	g := &gateway{demo: demo, discover: tailscale, execute: ssh, grants: map[string]access{}, running: map[string]context.CancelFunc{}}
+	g := &gateway{
+		demo: demo, discover: tailscale, execute: ssh,
+		grants: map[string]access{}, running: map[string]context.CancelFunc{},
+		probe: networkProbe(&local.Client{}), samples: map[Device]*quality{},
+	}
 	if demo {
 		g.discover = demoDevices
 		g.execute = simulate
@@ -65,6 +75,11 @@ func (g *gateway) refresh(ctx context.Context) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.devices = devices
+	for d := range g.samples {
+		if current, ok := g.find(d.ID); !ok || current != d {
+			delete(g.samples, d)
+		}
+	}
 	g.warning = ""
 	if err != nil {
 		g.warning = err.Error()
@@ -106,7 +121,11 @@ func (g *gateway) snapshot(agent bool) any {
 		if agent && (a.User == "" || a.Manual) {
 			continue
 		}
-		devices = append(devices, entry{d, a, g.running[d.ID] != nil, command(d.OS, "system") != ""})
+		row := entry{Device: d, access: a, Busy: g.running[d.ID] != nil, Supported: command(d.OS, "system") != ""}
+		if q := g.samples[d]; d.Online && q != nil && time.Since(q.Measured) < time.Minute {
+			row.Quality = q
+		}
+		devices = append(devices, row)
 	}
 	if !agent {
 		for i := len(g.history) - 1; i >= 0; i-- {

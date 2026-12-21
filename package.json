@@ -1,5 +1,5 @@
 {
-  "name": "ai-net",
+  "name": "ai-net-gateway",
   "private": true,
   "type": "module",
   "scripts": {

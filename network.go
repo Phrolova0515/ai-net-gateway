@@ -47,7 +47,7 @@ type tailnet struct {
 	local  *local.Client
 }
 
-func startNetwork(dir string, p profile) (mesh, error) {
+func startNetwork(dir string, p profile) (*tailnet, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}

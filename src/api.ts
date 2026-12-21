@@ -1,3 +1,11 @@
+export const routes = {
+  direct: 'P2P 直连',
+  derp: 'DERP 中继',
+  'peer-relay': '节点中继',
+  timeout: '探测超时',
+  unavailable: '无法测量',
+  unknown: '路径未知',
+}
 export interface Device {
   id: string
   name: string
@@ -8,6 +16,12 @@ export interface Device {
   online: boolean
   busy: boolean
   supported: boolean
+  quality?: {
+    route: keyof typeof routes
+    rttMs?: number
+    region?: string
+    measuredAt: string
+  }
 }
 export const checks = { system: '系统信息', uptime: '运行时间', disk: '磁盘用量' }
 export const statuses = { done: '已完成', running: '运行中', stopped: '已停止', failed: '失败' }
