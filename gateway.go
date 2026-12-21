@@ -1,0 +1,209 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+type access struct {
+	User   string `json:"user"`
+	Manual bool   `json:"manual"`
+}
+type entry struct {
+	Device
+	access
+	Busy      bool `json:"busy"`
+	Supported bool `json:"supported"`
+}
+type job struct {
+	Seq     int       `json:"seq"`
+	Device  string    `json:"device"`
+	Name    string    `json:"name"`
+	Actor   string    `json:"actor"`
+	Check   string    `json:"check"`
+	Command string    `json:"command"`
+	Status  string    `json:"status"`
+	Output  string    `json:"output"`
+	Time    time.Time `json:"time"`
+}
+type gateway struct {
+	discover  discover
+	execute   execute
+	demo      bool
+	refreshMu sync.Mutex
+	mu        sync.Mutex
+	devices   []Device
+	grants    map[string]access
+	running   map[string]context.CancelFunc
+	history   []*job
+	seq       int
+	warning   string
+}
+
+func newGateway(demo bool) *gateway {
+	g := &gateway{demo: demo, discover: tailscale, execute: ssh, grants: map[string]access{}, running: map[string]context.CancelFunc{}}
+	if demo {
+		g.discover = demoDevices
+		g.execute = simulate
+		for _, id := range []string{"rk3588", "workstation", "gpu-server"} {
+			g.grants[id] = access{User: "dev"}
+		}
+	}
+	return g
+}
+
+func (g *gateway) refresh(ctx context.Context) error {
+	g.refreshMu.Lock()
+	defer g.refreshMu.Unlock()
+	devices, err := g.discover(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.devices = devices
+	g.warning = ""
+	if err != nil {
+		g.warning = err.Error()
+		if len(g.grants) > 0 {
+			g.warning += " 设备授权已清除，请在重新连接后再次授权。"
+		}
+	}
+	for id := range g.grants {
+		if _, ok := g.find(id); !ok {
+			g.stop(id)
+			delete(g.grants, id)
+		}
+	}
+	return err
+}
+
+func (g *gateway) find(id string) (Device, bool) {
+	for _, d := range g.devices {
+		if d.ID == id {
+			return d, true
+		}
+	}
+	return Device{}, false
+}
+
+func (g *gateway) stop(id string) {
+	if cancel, ok := g.running[id]; ok {
+		cancel()
+	}
+}
+
+func (g *gateway) snapshot(agent bool) any {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	devices := []entry{}
+	jobs := []job{}
+	for _, d := range g.devices {
+		a := g.grants[d.ID]
+		if agent && (a.User == "" || a.Manual) {
+			continue
+		}
+		devices = append(devices, entry{d, a, g.running[d.ID] != nil, command(d.OS, "system") != ""})
+	}
+	if !agent {
+		for i := len(g.history) - 1; i >= 0; i-- {
+			jobs = append(jobs, *g.history[i])
+		}
+	}
+	return struct {
+		Demo    bool    `json:"demo"`
+		Devices []entry `json:"devices"`
+		Jobs    []job   `json:"jobs"`
+		Warning string  `json:"warning"`
+	}{g.demo, devices, jobs, g.warning}
+}
+
+func (g *gateway) mode(id, action, user string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	d, ok := g.find(id)
+	if !ok {
+		return errors.New("设备已变更，请刷新列表")
+	}
+	a := g.grants[id]
+	switch action {
+	case "grant":
+		if !username.MatchString(user) || a.User != "" || command(d.OS, "system") == "" || !d.Online {
+			return errors.New("请检查在线状态、授权状态和 SSH 用户名")
+		}
+		g.grants[id] = access{User: user}
+	case "revoke":
+		g.stop(id)
+		delete(g.grants, id)
+	case "manual", "release":
+		if a.User == "" {
+			return errors.New("设备尚未授权")
+		}
+		if action == "release" && g.running[id] != nil {
+			return errors.New("请先关闭终端或等待检查结束")
+		}
+		a.Manual = action == "manual"
+		if a.Manual {
+			g.stop(id)
+		}
+		g.grants[id] = a
+	default:
+		return errors.New("无效操作")
+	}
+	return nil
+}
+
+func (g *gateway) run(ctx context.Context, id, check, actor string) (job, error) {
+	if err := g.refresh(ctx); err != nil {
+		return job{}, err
+	}
+	g.mu.Lock()
+	d, ok := g.find(id)
+	a := g.grants[id]
+	cmd := command(d.OS, check)
+	if !ok || !d.Online || a.User == "" || a.Manual || cmd == "" || g.running[id] != nil || len(g.running) >= 12 {
+		g.mu.Unlock()
+		return job{}, errors.New("请确认设备在线、已授权且空闲，并选择支持的检查项")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	g.running[id] = cancel
+	g.seq++
+	j := &job{
+		Seq: g.seq, Device: id, Name: d.Name, Actor: actor,
+		Check: check, Command: cmd, Time: time.Now(), Status: "running",
+	}
+	g.history = append(g.history, j)
+	if len(g.history) > 100 {
+		for i, v := range g.history {
+			if v.Status != "running" {
+				g.history = append(g.history[:i], g.history[i+1:]...)
+				break
+			}
+		}
+	}
+	g.mu.Unlock()
+	output, err := g.execute(ctx, d, a.User, cmd)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.running, id)
+	j.Output = output
+	switch ctx.Err() {
+	case context.Canceled:
+		j.Status = "stopped"
+		j.Output = "网关已停止等待执行结果。"
+	case context.DeadlineExceeded:
+		j.Status = "failed"
+		j.Output = "连接或执行超时。"
+	default:
+		j.Status = "done"
+		if err != nil {
+			j.Status = "failed"
+			j.Output = fmt.Sprintf("%s\nSSH 执行失败 (%v)", output, err)
+		}
+	}
+	return *j, nil
+}

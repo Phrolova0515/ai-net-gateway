@@ -1,0 +1,82 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+)
+
+type request struct {
+	Action string `json:"action"`
+	Device string `json:"device"`
+	User   string `json:"user"`
+	Check  string `json:"check"`
+}
+
+func handler(g *gateway, host, owner, agent string, files http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+		if r.Host != host || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != "http://"+host) {
+			http.Error(w, "仅限本机访问", 403)
+			return
+		}
+		if r.URL.Path != "/api" {
+			files.ServeHTTP(w, r)
+			return
+		}
+		if r.Method != "POST" || r.Header.Get("Content-Type") != "application/json" {
+			http.Error(w, "请求格式错误", 400)
+			return
+		}
+		key := r.Header.Get("Authorization")
+		isAgent := agent != "" && key == "Bearer "+agent
+		if !isAgent && (owner == "" || key != "Bearer "+owner) {
+			http.Error(w, "请使用启动时显示的完整链接打开管理台。", 401)
+			return
+		}
+		var req request
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&req) != nil || dec.Decode(&struct{}{}) != io.EOF {
+			http.Error(w, "无效参数", 400)
+			return
+		}
+		if isAgent && req.Action != "refresh" && req.Action != "run" {
+			http.Error(w, "Agent 无权操作", 403)
+			return
+		}
+		ctx := r.Context()
+		var result any
+		var err error
+		switch req.Action {
+		case "state":
+		case "refresh":
+			g.refresh(ctx)
+		case "run":
+			actor := "控制台"
+			if isAgent {
+				actor = "Agent"
+			}
+			result, err = g.run(ctx, req.Device, req.Check, actor)
+		case "grant":
+			if err = g.refresh(ctx); err == nil {
+				err = g.mode(req.Device, req.Action, strings.TrimSpace(req.User))
+			}
+		default:
+			err = g.mode(req.Device, req.Action, "")
+		}
+		if err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
+		if result == nil {
+			result = g.snapshot(isAgent)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(result)
+	})
+}

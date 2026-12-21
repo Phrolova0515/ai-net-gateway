@@ -1,0 +1,27 @@
+/node_modules/
+/dist/
+/bin/
+*.log
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+.DS_Store
+Thumbs.db
+
+# AI Net state when AINET_HOME is inside the checkout
+.new-*
+instance.json
+profile.json
+session.lock
+pairings.json
+tailscaled.state*
+tailscaled.log*
+manager-*/
+device-*/
+webview/

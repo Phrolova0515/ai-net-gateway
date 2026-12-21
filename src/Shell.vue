@@ -1,0 +1,319 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import {
+  Network,
+  MonitorCog,
+  Server,
+  ArrowRight,
+  ChevronRight,
+  ArrowLeft,
+  Laptop,
+  RefreshCw,
+  Copy,
+  Check,
+  Link2,
+  Unlink,
+  Power,
+  Settings2,
+  X,
+  Plus,
+  LoaderCircle,
+} from '@lucide/vue'
+import App from './App.vue'
+import { post, type Device } from './api'
+
+type Role = 'manager' | 'device' | 'demo' | 'external' | ''
+type Setup = {
+  role: Role
+  name: string
+  control: string
+  ssh: boolean
+  stage: string
+  login: string
+  ip: string
+  message: string
+  defaultName: string
+  paired: Device[]
+  code?: string
+}
+const data = ref<Setup>()
+const pending = ref(false)
+const error = ref('')
+const role = ref<Role>('')
+const name = ref('')
+const control = ref('')
+const allowSSH = ref(false)
+const editing = ref(false)
+const code = ref('')
+const invite = ref('')
+const copied = ref(false)
+const pairModal = ref<HTMLDialogElement>()
+const confirm = ref<HTMLDialogElement>()
+const removal = ref<Device>()
+const status = computed(() => data.value?.stage === 'Running')
+const hasConsole = computed(
+  () =>
+    data.value?.role === 'demo' ||
+    data.value?.role === 'external' ||
+    (data.value?.role === 'manager' && status.value),
+)
+const roles = {
+  manager: '管理端',
+  device: '设备端',
+  demo: '演示模式',
+  external: '外部组网',
+  '': '选择模式',
+}
+let revision = 0
+let polling = false
+async function update(action = 'status', args: object = {}) {
+  const passive = action === 'status'
+  if (pending.value || (passive && polling)) return
+  if (!passive) {
+    pending.value = true
+    error.value = ''
+  } else polling = true
+  const rev = ++revision
+  try {
+    const next = await post<Setup>('/setup', { action, ...args })
+    if (rev !== revision) return
+    if (action === 'choose') {
+      editing.value = false
+      role.value = ''
+      code.value = ''
+      invite.value = ''
+    }
+    if (action === 'pair') code.value = ''
+    if (action === 'issue') {
+      invite.value = next.code || ''
+      copied.value = false
+      pairModal.value?.showModal()
+    }
+    if (action === 'forget') {
+      confirm.value?.close()
+      removal.value = undefined
+    }
+    if (invite.value && !next.code) {
+      invite.value = ''
+      pairModal.value?.close()
+    }
+    data.value = next
+    if (error.value.startsWith('无法连接')) error.value = ''
+  } catch (e) {
+    if (rev === revision)
+      error.value =
+        e instanceof TypeError ? '无法连接本机服务，请重新打开 AI Net。' : (e as Error).message
+  } finally {
+    if (passive) polling = false
+    else pending.value = false
+  }
+}
+function select(next: Role) {
+  role.value = next
+  name.value = data.value?.name || data.value?.defaultName || 'ainet'
+  control.value = data.value?.control || ''
+  allowSSH.value = next === 'device' && !!data.value?.ssh
+  error.value = ''
+}
+function choose() {
+  update('choose', {
+    role: role.value,
+    name: name.value.trim().toLowerCase(),
+    control: control.value.trim().replace(/\/+$/, ''),
+    ssh: allowSSH.value,
+  })
+}
+function settings() {
+  editing.value = true
+  select('')
+}
+function back() {
+  editing.value = false
+  select('')
+}
+function forget(d: Device) {
+  removal.value = d
+  confirm.value?.showModal()
+}
+async function copy(text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    copied.value = true
+    setTimeout(() => (copied.value = false), 1800)
+  } catch {
+    error.value = '请选中文本并手动复制。'
+  }
+}
+function cancelInvite() {
+  if (invite.value) {
+    invite.value = ''
+    update('cancel')
+  }
+}
+let timer: number
+onMounted(() => {
+  update()
+  timer = window.setInterval(() => {
+    if (!document.hidden && (data.value?.role === 'manager' || data.value?.role === 'device')) update()
+  }, 2400)
+})
+onUnmounted(() => clearInterval(timer))
+</script>
+
+<template>
+  <div v-if="error || data?.message" class="alert top-alert" role="alert">
+    {{ error || data?.message }}<button v-if="error" @click="error = ''"><X /></button>
+  </div>
+  <App
+    v-if="hasConsole && !editing"
+    :embedded="data?.role === 'manager'"
+    :paired="data?.paired.length || 0"
+    @forget="forget"
+  >
+    <button class="mode-settings" @click="settings"><Settings2 />切换模式</button>
+    <template #pair v-if="data?.role === 'manager'"
+      ><button class="primary add" :disabled="pending" @click="update('issue')">
+        <Plus />配对设备
+      </button></template
+    >
+  </App>
+  <div v-else class="welcome">
+    <div class="wrap bar">
+      <div class="brand">
+        <span><Network /></span>AI Net
+      </div>
+      <div class="tools">
+        <button v-if="editing" @click="back"><ArrowLeft />返回{{ roles[data!.role] }}</button>
+        <button v-else-if="data?.role" @click="settings"><Settings2 />切换模式</button>
+        <button v-else @click="post('/setup', { action: 'quit' })"><Power />退出</button>
+      </div>
+    </div>
+    <main v-if="!data" class="empty">
+      <LoaderCircle v-if="!error" class="spin" /><button v-else class="link" @click="update()">
+        重试
+      </button>
+    </main>
+    <main v-else-if="!data.role || editing" class="chooser">
+      <template v-if="!role">
+        <h1>这台电脑用来做什么？</h1>
+        <p>
+          {{
+            editing
+              ? '切换后会结束当前会话，已配对的设备会保留。'
+              : '选择这台设备的角色，以后可以随时切换。'
+          }}
+        </p>
+        <div class="choices">
+          <button class="panel choice" @click="select('manager')">
+            <span class="hero-icon"><MonitorCog /></span>
+            <h2>管理端</h2>
+            <p>在这里管理其他设备、分派检查任务，或打开 SSH 终端。</p>
+            <span class="cta">管理其他设备<ArrowRight /></span>
+          </button>
+          <button class="panel choice secondary" @click="select('device')">
+            <span class="hero-icon"><Server /></span>
+            <h2>设备端</h2>
+            <p>把这台电脑或开发板接入管理端，配对后可在后台运行。</p>
+            <span class="cta">接入管理端<ArrowRight /></span>
+          </button>
+        </div>
+        <button class="demo-link" :disabled="pending" @click="update('choose', { role: 'demo' })">
+          <Laptop />先用模拟设备体验<ChevronRight />
+        </button>
+      </template>
+      <form v-else class="panel enrollment" @submit.prevent="choose">
+        <button class="link" type="button" @click="select('')"><ArrowLeft />重新选择</button>
+        <h2>设置{{ roles[role] }}</h2>
+        <p>两端需登录同一个网络。AI Net 已内置 Tailscale，连接后将记住此模式。</p>
+        <label
+          >本机名称<input v-model.trim="name" required maxlength="63" placeholder="例如 mac-mini"
+        /></label>
+        <label v-if="role === 'device'" class="checkline"
+          ><input v-model="allowSSH" type="checkbox" />允许配对的管理端连接本机 SSH 服务</label
+        >
+        <details :open="!!control">
+          <summary>使用自建 Headscale</summary>
+          <label
+            >协调服务器地址<input v-model.trim="control" type="url" placeholder="留空使用 Tailscale"
+          /></label>
+        </details>
+        <button class="primary" :disabled="pending || !name">
+          {{ pending ? '正在连接…' : '连接网络' }}<ArrowRight />
+        </button>
+      </form>
+    </main>
+    <main v-else class="chooser">
+      <section class="panel enrollment">
+        <div class="node-title">
+          <span class="hero-icon"><Server v-if="data.role === 'device'" /><MonitorCog v-else /></span>
+          <div>
+            <h2>{{ data.name }}</h2>
+            <small>{{ roles[data.role] }} · {{ data.ip || '等待分配地址' }}</small>
+          </div>
+        </div>
+        <template v-if="!status">
+          <h3>
+            {{
+              data.login
+                ? '完成组网认证'
+                : data.stage === 'NeedsMachineAuth'
+                  ? '等待网络管理员批准'
+                  : '正在连接网络…'
+            }}
+          </h3>
+          <p>
+            两端使用相同的{{ data.control ? ' Headscale ' : ' Tailscale ' }}网络，连接成功后会自动继续。
+          </p>
+          <template v-if="data.login">
+            <button class="primary" @click="update('login')">在浏览器中登录<ArrowRight /></button>
+            <button class="demo-link" @click="copy(data.login)">
+              {{ copied ? '已复制' : '复制登录链接' }}
+            </button>
+          </template>
+          <button v-else class="outline" @click="update()"><RefreshCw />刷新状态</button>
+        </template>
+        <template v-else-if="!data.paired.length">
+          <h3><Link2 />配对管理端</h3>
+          <p>
+            在管理端点击“配对设备”，将一次性配对码粘贴到这里。配对后允许对方读取系统信息、运行时间和磁盘用量。
+          </p>
+          <form @submit.prevent="update('pair', { code })">
+            <input
+              aria-label="一次性配对码"
+              v-model.trim="code"
+              required
+              placeholder="输入配对码"
+              autocomplete="off"
+            /><button class="primary" :disabled="pending || !code">确认配对</button>
+          </form>
+        </template>
+        <template v-else>
+          <h3><Check />已配对 · {{ data.paired[0].name }}</h3>
+          <p>
+            管理端{{ data.paired[0].online ? '在线' : '离线' }} · SSH 终端{{
+              data.ssh ? '已允许' : '未启用'
+            }}。关闭窗口后设备端可继续在后台运行。
+          </p>
+          <button class="outline" @click="forget(data.paired[0])"><Unlink />解除配对</button>
+        </template>
+      </section>
+    </main>
+  </div>
+  <dialog ref="pairModal" @close="cancelInvite">
+    <div class="title">
+      <h2>配对设备</h2>
+      <button aria-label="关闭" @click="pairModal?.close()"><X /></button>
+    </div>
+    <p>在另一台设备上选择“设备端”，登录同一个网络后粘贴下方配对码。配对码十分钟内有效，仅可使用一次。</p>
+    <code class="paircode">{{ invite }}</code>
+    <button class="primary" @click="copy(invite)"><Copy />{{ copied ? '已复制' : '复制配对码' }}</button>
+  </dialog>
+  <dialog ref="confirm">
+    <h2>解除与 {{ removal?.name }} 的配对？</h2>
+    <p>本机会拒绝原有连接。如需再次连接，请在两端清除旧配对并重新生成配对码。</p>
+    <div class="actions">
+      <button class="outline" @click="confirm?.close()">取消</button
+      ><button class="primary" @click="update('forget', { id: removal?.id })">解除配对</button>
+    </div>
+  </dialog>
+</template>

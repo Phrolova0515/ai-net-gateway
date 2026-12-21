@@ -1,0 +1,267 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+type application struct {
+	dir, addr, owner, agent, wakeKey string
+	files                            http.Handler
+	mu                               sync.RWMutex
+	active                           profile
+	node                             *link
+	gateway                          *gateway
+	notice                           string
+	wake                             chan struct{}
+	quit                             chan struct{}
+}
+type setup struct {
+	profile
+	networkInfo
+	DefaultName string   `json:"defaultName"`
+	Paired      []Device `json:"paired"`
+	Code        string   `json:"code,omitempty"`
+}
+type edit struct {
+	profile
+	Action string `json:"action"`
+	Code   string `json:"code"`
+	ID     string `json:"id"`
+}
+
+var invalidName = regexp.MustCompile("[^a-z0-9-]+")
+
+func defaultName() string {
+	name, _ := os.Hostname()
+	name = strings.Trim(invalidName.ReplaceAllString(strings.ToLower(name), "-"), "-")
+	if name == "" {
+		return "ainet"
+	}
+	return strings.TrimRight(name[:min(len(name), 50)], "-")
+}
+func validateProfile(p profile) error {
+	if p.Role != "device" && p.Role != "manager" {
+		return errors.New("请选择管理端或设备端")
+	}
+	if len(p.Name) < 1 || len(p.Name) > 63 || invalidName.MatchString(p.Name) || strings.Trim(p.Name, "-") != p.Name {
+		return errors.New("设备名限 1 至 63 位小写字母、数字和中间的短横线")
+	}
+	if p.Control != "" {
+		u, err := url.Parse(p.Control)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
+			return errors.New("请输入有效的 Headscale HTTPS 地址")
+		}
+	}
+	return nil
+}
+func (a *application) profileFile() string { return filepath.Join(a.dir, "profile.json") }
+func (a *application) stop() {
+	if g := a.gateway; g != nil {
+		g.mu.Lock()
+		for id := range g.running {
+			g.stop(id)
+		}
+		clear(g.grants)
+		g.mu.Unlock()
+	}
+	if a.node != nil {
+		a.node.close()
+	}
+	a.active = profile{}
+	a.gateway = nil
+	a.node = nil
+	a.notice = ""
+}
+func (a *application) selectMode(p profile) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if p.Role != "" && p.Role != "demo" && p.Role != "external" {
+		if err := validateProfile(p); err != nil {
+			return err
+		}
+	}
+	if a.gateway != nil {
+		a.gateway.mu.Lock()
+		busy := len(a.gateway.running) > 0
+		a.gateway.mu.Unlock()
+		if busy {
+			return errors.New("请先结束任务和终端会话")
+		}
+	}
+	a.stop()
+	switch p.Role {
+	case "":
+	case "demo", "external":
+		a.gateway = newGateway(p.Role == "demo")
+	default:
+		dir := filepath.Join(a.dir, fmt.Sprintf("%s-%x", p.Role, sha256.Sum256([]byte(p.Control))))
+		m, err := startNetwork(dir, p)
+		if err != nil {
+			return fmt.Errorf("无法启动内置组网：%w", err)
+		}
+		l, err := newLink(p, m, filepath.Join(dir, "pairings.json"))
+		if err != nil {
+			m.close()
+			return fmt.Errorf("无法启动配对服务：%w", err)
+		}
+		a.node = l
+		if p.Role == "manager" {
+			a.gateway = newGateway(false)
+			a.gateway.discover = l.discover
+			a.gateway.execute = l.execute
+		}
+	}
+	a.active = p
+	if p.Role == "external" {
+		return nil
+	}
+	if p.Role == "demo" {
+		p = profile{}
+	}
+	if err := saveJSON(a.profileFile(), p); err != nil {
+		a.stop()
+		return err
+	}
+	return nil
+}
+func (a *application) setup(ctx context.Context, q edit) (setup, error) {
+	result := setup{DefaultName: defaultName(), Paired: []Device{}}
+	if q.Action == "choose" {
+		if err := a.selectMode(q.profile); err != nil {
+			return result, err
+		}
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	result.profile = a.active
+	result.Message = a.notice
+	l := a.node
+	if l == nil {
+		return result, nil
+	}
+	var err error
+	switch q.Action {
+	case "issue":
+		result.Code, err = l.issue(ctx)
+	case "pair":
+		err = l.pair(ctx, q.Code)
+	case "forget":
+		err = l.forget(q.ID)
+		if err == nil && a.gateway != nil {
+			a.gateway.refresh(ctx)
+		}
+	case "cancel":
+		l.mu.Lock()
+		l.invite = ""
+		l.mu.Unlock()
+	}
+	if err != nil {
+		return result, err
+	}
+	result.networkInfo, result.Paired, err = l.list(ctx)
+	if err != nil {
+		return result, err
+	}
+	l.mu.Lock()
+	if l.invite != "" && time.Now().Before(l.expires) {
+		result.Code = result.IP + "/" + l.invite
+	}
+	l.mu.Unlock()
+	if q.Action == "login" {
+		u, e := url.Parse(result.Login)
+		if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+			return result, errors.New("等待认证链接")
+		}
+		err = openLogin(result.Login)
+	}
+	return result, err
+}
+func notifyUI(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://"+a.addr+"; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.Host != a.addr || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != "http://"+a.addr) {
+		http.Error(w, "仅限本机", 403)
+		return
+	}
+	switch r.URL.Path {
+	case "/setup", "/wake":
+		token := a.owner
+		if r.URL.Path == "/wake" {
+			token = a.wakeKey
+		}
+		if r.Method != "POST" || token == "" || r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("Content-Type") != "application/json" {
+			http.Error(w, "请重新打开 AI Net。", 401)
+			return
+		}
+		if r.URL.Path == "/wake" {
+			notifyUI(a.wake)
+			w.WriteHeader(204)
+			return
+		}
+		var q edit
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&q) != nil {
+			http.Error(w, "请求无效", 400)
+			return
+		}
+		if q.Action == "quit" {
+			notifyUI(a.quit)
+			w.WriteHeader(204)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 16*time.Second)
+		defer cancel()
+		res, err := a.setup(ctx, q)
+		if err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(res)
+	case "/api", "/terminal":
+		a.mu.RLock()
+		g, node := a.gateway, a.node
+		if g == nil {
+			a.mu.RUnlock()
+			http.Error(w, "请先选择管理端模式", 409)
+			return
+		}
+		if r.URL.Path == "/terminal" {
+			a.mu.RUnlock()
+			if node == nil {
+				http.NotFound(w, r)
+				return
+			}
+			node.terminalSession(w, r, g, a.owner)
+			return
+		}
+		defer a.mu.RUnlock()
+		agent := a.agent
+		if g.demo {
+			agent = "demo-agent"
+		}
+		handler(g, a.addr, a.owner, agent, a.files).ServeHTTP(w, r)
+	default:
+		a.files.ServeHTTP(w, r)
+	}
+}

@@ -1,0 +1,54 @@
+export interface Device {
+  id: string
+  name: string
+  ip: string
+  os: string
+  user: string
+  manual: boolean
+  online: boolean
+  busy: boolean
+  supported: boolean
+}
+export const checks = { system: '系统信息', uptime: '运行时间', disk: '磁盘用量' }
+export const statuses = { done: '已完成', running: '运行中', stopped: '已停止', failed: '失败' }
+export type Check = keyof typeof checks
+export interface Job {
+  seq: number
+  device: string
+  name: string
+  actor: string
+  check: Check
+  command: string
+  time: string
+  status: keyof typeof statuses
+  output: string
+}
+export interface State {
+  demo: boolean
+  devices: Device[]
+  jobs: Job[]
+  warning: string
+}
+
+if (location.hash) {
+  sessionStorage.setItem('owner', location.hash.slice(1))
+  history.replaceState(null, '', location.pathname)
+}
+export async function api<T>(action: string, device = '', user = '', check = ''): Promise<T> {
+  return post('/api', { action, device, user, check })
+}
+export function ownerKey() {
+  return sessionStorage.getItem('owner') || ''
+}
+export async function post<T>(path: string, body: object): Promise<T> {
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + ownerKey(),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  })
+  if (!response.ok) throw new Error((await response.text()).trim())
+  return response.status === 204 ? (undefined as T) : response.json()
+}
