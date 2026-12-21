@@ -18,9 +18,13 @@ import {
   X,
   Plus,
   LoaderCircle,
+  Download,
+  ExternalLink,
+  CheckCircle2,
+  Sparkles,
 } from '@lucide/vue'
 import App from './App.vue'
-import { post, type Device } from './api'
+import { post, type Device, type UpdateInfo } from './api'
 
 type Role = 'manager' | 'device' | 'demo' | 'external' | ''
 type Setup = {
@@ -33,6 +37,8 @@ type Setup = {
   ip: string
   message: string
   defaultName: string
+  version?: string
+  repo?: string
   paired: Device[]
   code?: string
 }
@@ -49,7 +55,12 @@ const invite = ref('')
 const copied = ref(false)
 const pairModal = ref<HTMLDialogElement>()
 const confirm = ref<HTMLDialogElement>()
+const updateModal = ref<HTMLDialogElement>()
 const removal = ref<Device>()
+const updateInfo = ref<UpdateInfo>()
+const checkingUpdate = ref(false)
+const applyingUpdate = ref(false)
+const updateError = ref('')
 const status = computed(() => data.value?.stage === 'Running')
 const hasConsole = computed(
   () =>
@@ -150,9 +161,52 @@ function cancelInvite() {
     update('cancel')
   }
 }
+async function checkForUpdate(silent = false) {
+  if (checkingUpdate.value || applyingUpdate.value) return
+  checkingUpdate.value = true
+  if (!silent) updateError.value = ''
+  try {
+    updateInfo.value = await post<UpdateInfo>('/setup', { action: 'check-update' })
+  } catch (e) {
+    if (!silent) {
+      updateError.value =
+        e instanceof TypeError ? '无法连接本机服务，请稍后重试。' : (e as Error).message
+    }
+  } finally {
+    checkingUpdate.value = false
+  }
+}
+function openUpdateSheet() {
+  updateError.value = ''
+  updateModal.value?.showModal()
+  if (!updateInfo.value && !checkingUpdate.value) {
+    checkForUpdate(false)
+  }
+}
+async function installUpdate() {
+  if (applyingUpdate.value) return
+  applyingUpdate.value = true
+  updateError.value = ''
+  try {
+    updateInfo.value = await post<UpdateInfo>('/setup', { action: 'apply-update' })
+  } catch (e) {
+    updateError.value =
+      e instanceof TypeError ? '下载中断，请检查网络或手动前往 GitHub 更新。' : (e as Error).message
+  } finally {
+    applyingUpdate.value = false
+  }
+}
+async function openReleasePage() {
+  try {
+    await post('/setup', { action: 'open-release', url: updateInfo.value?.releaseUrl || '' })
+  } catch (e) {
+    updateError.value = (e as Error).message
+  }
+}
 let timer: number
 onMounted(() => {
   update()
+  checkForUpdate(true)
   timer = window.setInterval(() => {
     if (!document.hidden && (data.value?.role === 'manager' || data.value?.role === 'device')) update()
   }, 2400)
@@ -170,6 +224,9 @@ onUnmounted(() => clearInterval(timer))
     :paired="data?.paired.map((d) => d.id).join(',') || ''"
     @forget="forget"
   >
+    <button class="update-trigger" :class="{ hasNew: updateInfo?.available }" @click="openUpdateSheet">
+      <Download />{{ updateInfo?.available ? '发现更新' : data?.version || '更新' }}<i v-if="updateInfo?.available" />
+    </button>
     <button class="mode-settings" @click="settings"><Settings2 />切换模式</button>
     <template #pair v-if="data?.role === 'manager'"
       ><button class="primary add" :disabled="pending" @click="update('issue')">
@@ -183,6 +240,10 @@ onUnmounted(() => clearInterval(timer))
         <span><Network /></span>AI Net
       </div>
       <div class="tools">
+        <button class="update-trigger" :class="{ hasNew: updateInfo?.available }" @click="openUpdateSheet">
+          <Download />{{ updateInfo?.available ? '发现更新' : data?.version || '检查更新'
+          }}<i v-if="updateInfo?.available" />
+        </button>
         <button v-if="editing" @click="back"><ArrowLeft />返回{{ roles[data!.role] }}</button>
         <button v-else-if="data?.role" @click="settings"><Settings2 />切换模式</button>
         <button v-else @click="post('/setup', { action: 'quit' }).catch(() => {})"><Power />退出</button>
@@ -314,6 +375,66 @@ onUnmounted(() => clearInterval(timer))
     <div class="actions">
       <button class="outline" @click="confirm?.close()">取消</button
       ><button class="primary" @click="update('forget', { id: removal?.id })">解除配对</button>
+    </div>
+  </dialog>
+  <dialog ref="updateModal" class="update-sheet" aria-label="软件更新">
+    <div class="title">
+      <span class="glyph"><Sparkles /></span>
+      <div>
+        <h2>软件更新</h2>
+        <small>{{ data?.repo || 'GitHub Releases' }} · 当前 {{ data?.version || updateInfo?.current || 'dev' }}</small>
+      </div>
+      <button aria-label="关闭" @click="updateModal?.close()"><X /></button>
+    </div>
+    <div v-if="updateError" class="alert">{{ updateError }}</div>
+    <div v-if="checkingUpdate" class="update-status">
+      <LoaderCircle class="spin" />正在从 GitHub 检查最新版本…
+    </div>
+    <template v-else-if="updateInfo">
+      <div class="update-card" :class="{ ready: updateInfo.available || updateInfo.applied }">
+        <div class="update-head">
+          <CheckCircle2 v-if="!updateInfo.available || updateInfo.applied" class="ok-icon" />
+          <Download v-else class="new-icon" />
+          <div>
+            <strong>{{
+              updateInfo.applied
+                ? '更新已就绪 · ' + updateInfo.latest
+                : updateInfo.available
+                  ? '可用更新 · ' + updateInfo.latest
+                  : 'AI Net 已是最新版本'
+            }}</strong>
+            <small v-if="updateInfo.publishedAt">
+              发布于 {{ new Date(updateInfo.publishedAt).toLocaleDateString('zh-CN') }}
+              {{ updateInfo.asset ? ' · ' + updateInfo.asset : '' }}
+            </small>
+          </div>
+        </div>
+        <p class="update-msg">{{ updateInfo.message }}</p>
+        <pre v-if="updateInfo.notes" class="release-notes">{{ updateInfo.notes }}</pre>
+      </div>
+    </template>
+    <div class="actions update-actions">
+      <button
+        v-if="updateInfo?.applied"
+        class="primary"
+        @click="post('/setup', { action: 'quit' }).catch(() => {})"
+      >
+        <Power />退出 AI Net 以完成更新
+      </button>
+      <button
+        v-else-if="updateInfo?.available && updateInfo?.canInstall"
+        class="primary"
+        :disabled="applyingUpdate"
+        @click="installUpdate"
+      >
+        <LoaderCircle v-if="applyingUpdate" class="spin" /><Download v-else />{{
+          applyingUpdate ? '正在下载并校验…' : '立即下载更新'
+        }}
+      </button>
+      <button class="outline" :disabled="checkingUpdate || applyingUpdate" @click="checkForUpdate(false)">
+        <RefreshCw :class="{ spin: checkingUpdate }" />重新检查
+      </button>
+      <button class="outline" @click="openReleasePage"><ExternalLink />GitHub</button>
     </div>
   </dialog>
 </template>

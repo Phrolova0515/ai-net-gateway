@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,6 +25,7 @@ type application struct {
 	node                             *link
 	gateway                          *gateway
 	notice                           string
+	updating                         atomic.Bool
 	wake                             chan struct{}
 	quit                             chan struct{}
 }
@@ -31,6 +33,8 @@ type setup struct {
 	profile
 	networkInfo
 	DefaultName string   `json:"defaultName"`
+	Version     string   `json:"version"`
+	Repo        string   `json:"repo"`
 	Paired      []Device `json:"paired"`
 	Code        string   `json:"code,omitempty"`
 }
@@ -39,6 +43,7 @@ type edit struct {
 	Action string `json:"action"`
 	Code   string `json:"code"`
 	ID     string `json:"id"`
+	URL    string `json:"url"`
 }
 
 var invalidName = regexp.MustCompile("[^a-z0-9-]+")
@@ -142,7 +147,7 @@ func (a *application) selectMode(p profile) error {
 	return nil
 }
 func (a *application) setup(ctx context.Context, q edit) (setup, error) {
-	result := setup{DefaultName: defaultName(), Paired: []Device{}}
+	result := setup{DefaultName: defaultName(), Version: appVersion, Repo: releaseRepo, Paired: []Device{}}
 	if q.Action == "choose" {
 		if err := a.selectMode(q.profile); err != nil {
 			return result, err
@@ -233,6 +238,64 @@ func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if q.Action == "quit" {
 			notifyUI(a.quit)
 			w.WriteHeader(204)
+			return
+		}
+		if q.Action == "open-release" {
+			target := q.URL
+			if target == "" {
+				target = "https://github.com/" + releaseRepo + "/releases"
+			}
+			if !allowedRepoHTMLURL(target, releaseRepo) {
+				http.Error(w, "无效的发布页地址", 400)
+				return
+			}
+			if err := openLogin(target); err != nil {
+				http.Error(w, err.Error(), 409)
+				return
+			}
+			w.WriteHeader(204)
+			return
+		}
+		if q.Action == "check-update" {
+			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+			defer cancel()
+			info, err := checkUpdate(ctx)
+			if err != nil {
+				http.Error(w, err.Error(), 409)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(info)
+			return
+		}
+		if q.Action == "apply-update" {
+			a.mu.RLock()
+			g := a.gateway
+			a.mu.RUnlock()
+			if g != nil {
+				g.mu.Lock()
+				busy := len(g.running) > 0
+				g.mu.Unlock()
+				if busy {
+					http.Error(w, "请先结束运行中的任务和终端会话后再更新", 409)
+					return
+				}
+			}
+			if !a.updating.CompareAndSwap(false, true) {
+				http.Error(w, "正在下载更新，请稍候", 409)
+				return
+			}
+			defer a.updating.Store(false)
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(3 * time.Minute))
+			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+			defer cancel()
+			info, err := applyUpdate(ctx)
+			if err != nil {
+				http.Error(w, err.Error(), 409)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(info)
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 16*time.Second)

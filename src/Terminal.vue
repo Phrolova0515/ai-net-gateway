@@ -16,7 +16,11 @@ const failure = ref('')
 const busy = ref(false)
 const ready = ref(false)
 let ws: WebSocket | undefined
-const term = new Terminal({ fontSize: 14, theme: { background: '#141c30' } })
+const term = new Terminal({
+  fontSize: 13.5,
+  fontFamily: "'SF Mono', ui-monospace, 'Cascadia Mono', Consolas, monospace",
+  theme: { background: '#16181d', foreground: '#ebedf5', cursor: '#0a84ff' },
+})
 const fit = new FitAddon()
 term.loadAddon(fit)
 const resize = new ResizeObserver(() => {

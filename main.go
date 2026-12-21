@@ -61,6 +61,7 @@ func focus(path string) error {
 }
 
 func main() {
+	cleanupOldBinary()
 	// Use only the network chosen in AI Net, never another CLI's unattended login.
 	for _, key := range []string{"TS_CONTROL_URL", "TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE"} {
 		os.Unsetenv(key)
@@ -75,7 +76,12 @@ func main() {
 	terminal := flag.Bool("ssh", false, "允许已配对的管理端连接本机 SSH 服务")
 	live := flag.Bool("live", false, "使用外部 Tailscale 客户端")
 	agents := flag.Bool("agents", false, "生成 Agent 会话令牌")
+	showVer := flag.Bool("version", false, "显示版本信息")
 	flag.Parse()
+	if *showVer {
+		fmt.Printf("AI Net %s (%s)\n", appVersion, releaseRepo)
+		return
+	}
 	dir := os.Getenv("AINET_HOME")
 	if dir == "" {
 		base, err := os.UserConfigDir()

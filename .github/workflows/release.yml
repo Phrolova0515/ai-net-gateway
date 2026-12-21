@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version tag (e.g. v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Build frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Cross-build release binaries
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+          TAGS: ts_omit_logtail,ts_omit_netlog,ts_omit_desktop_sessions
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          COMMON="-s -w -X main.appVersion=${TAG} -X main.releaseRepo=${REPO}"
+
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -tags "$TAGS" -ldflags "-H=windowsgui $COMMON" -o bin/ainet.exe .
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -tags "$TAGS" -ldflags "$COMMON" -o bin/ainet-macos-arm64 .
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -tags "$TAGS" -ldflags "$COMMON" -o bin/ainet-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -tags "$TAGS" -ldflags "$COMMON" -o bin/ainet-linux-arm64 .
+
+          go run package_mac.go
+
+          (
+            cd bin
+            sha256sum ainet.exe ainet-macos-arm64 ainet-linux-amd64 ainet-linux-arm64 AI-Net-macOS-arm64.zip > SHA256SUMS.txt
+          )
+          cat bin/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            bin/ainet.exe
+            bin/ainet-macos-arm64
+            bin/ainet-linux-amd64
+            bin/ainet-linux-arm64
+            bin/AI-Net-macOS-arm64.zip
+            bin/SHA256SUMS.txt

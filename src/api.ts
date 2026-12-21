@@ -43,6 +43,18 @@ export interface State {
   jobs: Job[]
   warning: string
 }
+export interface UpdateInfo {
+  current: string
+  latest?: string
+  available: boolean
+  canInstall: boolean
+  releaseUrl?: string
+  notes?: string
+  asset?: string
+  publishedAt?: string
+  message?: string
+  applied?: boolean
+}
 
 if (location.hash) {
   sessionStorage.setItem('owner', location.hash.slice(1))
