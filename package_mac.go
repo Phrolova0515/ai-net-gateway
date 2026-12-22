@@ -14,6 +14,7 @@ const info = `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
  <key>CFBundleExecutable</key><string>ainet</string>
+ <key>CFBundleIconFile</key><string>AppIcon</string>
  <key>CFBundleIdentifier</key><string>local.ainet.desktop</string>
  <key>CFBundleName</key><string>AI Net</string>
  <key>CFBundlePackageType</key><string>APPL</string>
@@ -47,6 +48,13 @@ func main() {
 	must(err)
 	_, err = io.Copy(ex, b)
 	must(err)
+	if icns, err := os.Open("assets/AppIcon.icns"); err == nil {
+		defer icns.Close()
+		ic, err := z.Create("AI Net.app/Contents/Resources/AppIcon.icns")
+		must(err)
+		_, err = io.Copy(ic, icns)
+		must(err)
+	}
 	must(z.Close())
 	must(f.Close())
 }

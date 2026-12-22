@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import {
-  Network,
   MonitorCog,
   Server,
   ArrowRight,
@@ -22,9 +21,13 @@ import {
   ExternalLink,
   CheckCircle2,
   Sparkles,
+  Sun,
+  Moon,
 } from '@lucide/vue'
 import App from './App.vue'
+import BrandMark from './BrandMark.vue'
 import { post, type Device, type UpdateInfo } from './api'
+import { theme, toggleTheme } from './theme'
 
 type Role = 'manager' | 'device' | 'demo' | 'external' | ''
 type Setup = {
@@ -53,7 +56,12 @@ const allowSSH = ref(false)
 const editing = ref(false)
 const code = ref('')
 const invite = ref('')
-const copied = ref(false)
+const copied = ref('')
+const controlLabel = computed(() => {
+  const c = data.value?.control
+  if (!c) return 'Tailscale'
+  return 'Headscale · ' + c.replace(/^https?:\/\//, '')
+})
 const pairModal = ref<HTMLDialogElement>()
 const confirm = ref<HTMLDialogElement>()
 const updateModal = ref<HTMLDialogElement>()
@@ -106,7 +114,7 @@ async function update(action = 'status', args: object = {}) {
     if (action === 'pair') code.value = ''
     if (action === 'issue') {
       invite.value = next.code || ''
-      copied.value = false
+      copied.value = ''
       pairModal.value?.showModal()
     }
     if (action === 'forget') {
@@ -160,11 +168,13 @@ function forget(d: Device) {
   removal.value = d
   confirm.value?.showModal()
 }
-async function copy(text: string) {
+async function copy(text: string, key = 'default') {
   try {
     await navigator.clipboard.writeText(text)
-    copied.value = true
-    setTimeout(() => (copied.value = false), 1800)
+    copied.value = key
+    setTimeout(() => {
+      if (copied.value === key) copied.value = ''
+    }, 1800)
   } catch {
     error.value = '请选中文本并手动复制。'
   }
@@ -239,6 +249,14 @@ onUnmounted(() => clearInterval(timer))
     :paired="data?.paired.map((d) => d.id).join(',') || ''"
     @forget="forget"
   >
+    <button
+      class="icon-toggle"
+      :aria-label="theme === 'dark' ? '切换浅色外观' : '切换深色外观'"
+      :title="theme === 'dark' ? '切换浅色外观' : '切换深色外观'"
+      @click="toggleTheme"
+    >
+      <Sun v-if="theme === 'dark'" /><Moon v-else />
+    </button>
     <button class="update-trigger" :class="{ hasNew: updateInfo?.available }" @click="openUpdateSheet">
       <Download />{{ updateLabel }}<i v-if="updateInfo?.available" />
     </button>
@@ -250,23 +268,33 @@ onUnmounted(() => clearInterval(timer))
     >
   </App>
   <div v-else class="welcome">
-    <div class="wrap bar">
-      <div class="brand">
-        <span><Network /></span>AI Net
+    <header class="welcome-header">
+      <div class="wrap bar">
+        <div class="brand">
+          <BrandMark class="brand-logo" />AI Net
+        </div>
+        <div class="tools">
+          <button
+            class="icon-toggle"
+            :aria-label="theme === 'dark' ? '切换浅色外观' : '切换深色外观'"
+            :title="theme === 'dark' ? '切换浅色外观' : '切换深色外观'"
+            @click="toggleTheme"
+          >
+            <Sun v-if="theme === 'dark'" /><Moon v-else />
+          </button>
+          <button
+            class="update-trigger"
+            :class="{ hasNew: updateInfo?.available }"
+            @click="openUpdateSheet"
+          >
+            <Download />{{ updateLabel }}<i v-if="updateInfo?.available" />
+          </button>
+          <button v-if="editing" @click="back"><ArrowLeft />返回{{ roles[data!.role] }}</button>
+          <button v-else-if="data?.role" @click="settings"><Settings2 />切换模式</button>
+          <button v-else @click="post('/setup', { action: 'quit' }).catch(() => {})"><Power />退出</button>
+        </div>
       </div>
-      <div class="tools">
-        <button
-          class="update-trigger"
-          :class="{ hasNew: updateInfo?.available }"
-          @click="openUpdateSheet"
-        >
-          <Download />{{ updateLabel }}<i v-if="updateInfo?.available" />
-        </button>
-        <button v-if="editing" @click="back"><ArrowLeft />返回{{ roles[data!.role] }}</button>
-        <button v-else-if="data?.role" @click="settings"><Settings2 />切换模式</button>
-        <button v-else @click="post('/setup', { action: 'quit' }).catch(() => {})"><Power />退出</button>
-      </div>
-    </div>
+    </header>
     <main v-if="!data" class="empty">
       <LoaderCircle v-if="!error" class="spin" /><button v-else class="link" @click="update()">
         重试
@@ -274,6 +302,7 @@ onUnmounted(() => clearInterval(timer))
     </main>
     <main v-else-if="!data.role || editing" class="chooser">
       <template v-if="!role">
+        <BrandMark class="hero-brand" />
         <h1>这台电脑用来做什么？</h1>
         <p>
           {{
@@ -322,7 +351,92 @@ onUnmounted(() => clearInterval(timer))
       </form>
     </main>
     <main v-else class="chooser">
-      <section class="panel enrollment">
+      <section v-if="status && data.paired.length" class="panel node-dashboard">
+        <div class="node-head">
+          <div class="node-id">
+            <span class="hero-icon"><Server /></span>
+            <div>
+              <div class="node-name-row">
+                <h2>{{ data.name }}</h2>
+                <span class="pill live-pill">运行中</span>
+              </div>
+              <small>{{ roles[data.role] }} · 后台常驻就绪</small>
+            </div>
+          </div>
+          <button
+            v-if="data.ip"
+            class="ip-pill"
+            type="button"
+            @click="copy(data.ip, 'ip')"
+            title="点击复制虚拟 IP"
+          >
+            <code>{{ data.ip }}</code>
+            <span>{{ copied === 'ip' ? '已复制' : '复制' }}</span>
+          </button>
+        </div>
+
+        <div class="topo-card" :class="{ active: data.paired[0].online }">
+          <div class="topo-node">
+            <span class="topo-glyph local"><Server /></span>
+            <div>
+              <strong>本机</strong>
+              <code>{{ data.ip }}</code>
+            </div>
+          </div>
+          <div class="topo-link">
+            <span class="topo-badge">{{
+              data.paired[0].online ? 'WireGuard 已互联' : '等待管理端上线'
+            }}</span>
+            <svg class="topo-svg" viewBox="0 0 160 14" preserveAspectRatio="none" aria-hidden="true">
+              <line
+                x1="4"
+                y1="7"
+                x2="156"
+                y2="7"
+                :class="{ flowing: data.paired[0].online }"
+              />
+            </svg>
+          </div>
+          <div class="topo-node right">
+            <div>
+              <strong :title="data.paired[0].name">{{ data.paired[0].name }}</strong>
+              <span class="peer-state" :class="{ online: data.paired[0].online }">
+                <span class="dot-wrap"><i class="dot-pulse" /><i class="dot-core" /></span>
+                {{ data.paired[0].online ? '管理端在线' : '管理端离线' }}
+              </span>
+            </div>
+            <span class="topo-glyph peer"><MonitorCog /></span>
+          </div>
+        </div>
+
+        <div class="prop-list">
+          <div class="prop-row">
+            <span>协调网络</span>
+            <code class="prop-val">{{ controlLabel }}</code>
+          </div>
+          <div class="prop-row">
+            <span>SSH 交互终端</span>
+            <span class="pill" :class="data.ssh ? 'live-pill' : 'muted-pill'">{{
+              data.ssh ? '已允许 · 127.0.0.1:22' : '未启用'
+            }}</span>
+          </div>
+          <div class="prop-row">
+            <span>授权只读检查</span>
+            <span class="prop-val">系统信息 · 运行时间 · 磁盘用量</span>
+          </div>
+          <div class="prop-row">
+            <span>后台保活</span>
+            <span class="prop-dim">关闭窗口后继续在托盘运行</span>
+          </div>
+        </div>
+
+        <div class="node-foot">
+          <span class="prop-dim">端到端加密，仅响应已配对管理端</span>
+          <button class="danger-ghost" @click="forget(data.paired[0])"><Unlink />解除配对</button>
+        </div>
+      </section>
+
+      <section v-else class="panel enrollment">
         <div class="node-title">
           <span class="hero-icon"><Server v-if="data.role === 'device'" /><MonitorCog v-else /></span>
           <div>
@@ -345,13 +459,13 @@ onUnmounted(() => clearInterval(timer))
           </p>
           <template v-if="data.login">
             <button class="primary" @click="update('login')">在浏览器中登录<ArrowRight /></button>
-            <button class="demo-link" @click="copy(data.login)">
-              {{ copied ? '已复制' : '复制登录链接' }}
+            <button class="demo-link" @click="copy(data.login, 'login')">
+              {{ copied === 'login' ? '已复制' : '复制登录链接' }}
             </button>
           </template>
           <button v-else class="outline" @click="update()"><RefreshCw />刷新状态</button>
         </template>
-        <template v-else-if="!data.paired.length">
+        <template v-else>
           <h3><Link2 />配对管理端</h3>
           <p>
             在管理端点击“配对设备”，将一次性配对码粘贴到这里。配对后允许对方读取系统信息、运行时间和磁盘用量。
@@ -366,15 +480,6 @@ onUnmounted(() => clearInterval(timer))
             /><button class="primary" :disabled="pending || !code">确认配对</button>
           </form>
         </template>
-        <template v-else>
-          <h3><Check />已配对 · {{ data.paired[0].name }}</h3>
-          <p>
-            管理端{{ data.paired[0].online ? '在线' : '离线' }} · SSH 终端{{
-              data.ssh ? '已允许' : '未启用'
-            }}。关闭窗口后设备端可继续在后台运行。
-          </p>
-          <button class="outline" @click="forget(data.paired[0])"><Unlink />解除配对</button>
-        </template>
       </section>
     </main>
   </div>
@@ -385,7 +490,9 @@ onUnmounted(() => clearInterval(timer))
     </div>
     <p>在另一台设备上选择“设备端”，登录同一个网络后粘贴下方配对码。配对码十分钟内有效，仅可使用一次。</p>
     <code class="paircode">{{ invite }}</code>
-    <button class="primary" @click="copy(invite)"><Copy />{{ copied ? '已复制' : '复制配对码' }}</button>
+    <button class="primary" @click="copy(invite, 'invite')">
+      <Copy />{{ copied === 'invite' ? '已复制' : '复制配对码' }}
+    </button>
   </dialog>
   <dialog ref="confirm">
     <h2>解除与 {{ removal?.name }} 的配对？</h2>

@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { defineAsyncComponent, computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  Network,
   Boxes,
   ListChecks,
   CircleHelp,
@@ -27,6 +26,7 @@ import {
   Radio,
   Unplug,
 } from '@lucide/vue'
+import BrandMark from './BrandMark.vue'
 import {
   api,
   checks,
@@ -63,6 +63,15 @@ const changing = ref(false)
 const copied = ref('')
 const pending = ref(new Set<string>())
 const online = computed(() => state.value.devices.filter((d) => d.online).length)
+const directCount = computed(
+  () => state.value.devices.filter((d) => d.online && d.quality?.route === 'direct').length,
+)
+const relayedCount = computed(
+  () =>
+    state.value.devices.filter(
+      (d) => d.online && (d.quality?.route === 'derp' || d.quality?.route === 'peer-relay'),
+    ).length,
+)
 const list = computed(() =>
   state.value.devices.filter(
     (d) =>
@@ -220,7 +229,7 @@ onUnmounted(() => {
   <header>
     <div class="wrap bar">
       <div class="brand">
-        <span><Network :size="21" /></span>AI Net
+        <BrandMark class="brand-logo" />AI Net
       </div>
       <nav>
         <button :class="{ active: !historyPage }" @click="historyPage = false"><Boxes />设备管理</button>
@@ -238,11 +247,16 @@ onUnmounted(() => {
   </header>
   <main class="wrap">
     <div class="heading">
-      <h1>{{ historyPage ? '任务记录' : '设备管理' }}</h1>
-      <span v-if="!historyPage && ready" class="summary"
-        >共 {{ state.devices.length }} 台 <i /> <b />{{ online }} 台在线</span
-      >
-      <span v-else-if="historyPage" class="summary">本次会话 · {{ state.jobs.length }} 条</span>
+      <div class="heading-copy">
+        <h1>{{ historyPage ? '任务记录' : '设备管理' }}</h1>
+        <span v-if="!historyPage && ready" class="summary">
+          <b />{{ online }} / {{ state.devices.length }} 台在线
+          <template v-if="directCount"><i />P2P 直连 {{ directCount }} 台</template>
+          <template v-if="relayedCount"><i />中继 {{ relayedCount }} 台</template>
+          <template v-if="state.jobs.length"><i />任务 {{ state.jobs.length }} 条</template>
+        </span>
+        <span v-else-if="historyPage" class="summary">本次会话 · {{ state.jobs.length }} 条</span>
+      </div>
       <button class="outline" :disabled="refreshing || changing" @click="sync('refresh')">
         <RefreshCw :class="{ spin: refreshing }" />刷新
       </button>
@@ -410,7 +424,8 @@ onUnmounted(() => {
             </button>
           </div>
           <div class="output-box" aria-live="polite">
-            <div>
+            <div class="term-bar">
+              <span class="mac-dots" aria-hidden="true"><i /><i /><i /></span>
               <Terminal />{{ state.demo ? '模拟输出' : embedded ? '设备输出' : 'SSH 输出' }}
               <button v-if="latest?.output" aria-label="复制输出" @click="copy('result', latest.output)">
                 <Check v-if="copied === 'result'" /><Copy v-else />

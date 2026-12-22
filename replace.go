@@ -53,7 +53,7 @@ func replaceWindows(exe, tmp string, rename func(string, string) error) error {
 	}
 	dir := exe + ".ainet-rollback"
 	if err := os.Mkdir(dir, 0700); err != nil {
-		return fmt.Errorf("无法创建独立备份目录，请检查已有备份：%w", err)
+		return fmt.Errorf("无法创建独立备份目录 %s，请检查已有备份：%w", dir, err)
 	}
 	marker, backup := filepath.Join(dir, "update.json"), filepath.Join(dir, "previous.exe")
 	keep := false

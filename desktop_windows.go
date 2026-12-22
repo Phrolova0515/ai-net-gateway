@@ -87,7 +87,27 @@ func desktop(dir, address string, wake, quit <-chan struct{}) error {
 	fg := user32.NewProc("SetForegroundWindow")
 	raise := func() { show.Call(hwnd, 9); fg.Call(hwnd) }
 	const notify = 0x8000 + 97
-	icon, _, _ := user32.NewProc("LoadIconW").Call(0, 32512)
+	hInst, _, _ := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetModuleHandleW").Call(0)
+	loadImg := user32.NewProc("LoadImageW")
+	destroyIcon := user32.NewProc("DestroyIcon")
+	smW, _, _ := screen.Call(49)
+	smH, _, _ := screen.Call(50)
+	bigW, _, _ := screen.Call(11)
+	bigH, _, _ := screen.Call(12)
+	smallIcon, _, _ := loadImg.Call(hInst, 1, 1, smW, smH, 0)
+	bigIcon, _, _ := loadImg.Call(hInst, 1, 1, bigW, bigH, 0)
+	if smallIcon != 0 {
+		defer destroyIcon.Call(smallIcon)
+		user32.NewProc("SendMessageW").Call(hwnd, 0x0080, 0, smallIcon)
+	}
+	if bigIcon != 0 {
+		defer destroyIcon.Call(bigIcon)
+		user32.NewProc("SendMessageW").Call(hwnd, 0x0080, 1, bigIcon)
+	}
+	icon := smallIcon
+	if icon == 0 {
+		icon, _, _ = user32.NewProc("LoadIconW").Call(0, 32512)
+	}
 	tray := trayData{Hwnd: hwnd, ID: 1, Flags: 7, Callback: notify, Icon: icon}
 	tray.Size = uint32(unsafe.Sizeof(tray))
 	copy(tray.Tip[:], windows.StringToUTF16("AI Net · 点击打开，右键显示菜单"))
