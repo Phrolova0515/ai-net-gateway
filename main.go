@@ -189,7 +189,7 @@ func launch(dir, path string, p profile, headless, agents bool) error {
 			fmt.Println(initialNotice)
 		}
 		if initialNode != nil {
-			go deviceSetup(ctx, initialNode)
+			go a.deviceSetup(ctx, initialNode)
 		}
 		for {
 			select {
@@ -209,7 +209,7 @@ func launch(dir, path string, p profile, headless, agents bool) error {
 }
 
 // On a headless board the first login and pairing can be completed via the terminal.
-func deviceSetup(ctx context.Context, l *link) {
+func (a *application) deviceSetup(ctx context.Context, l *link) {
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	last := ""
@@ -241,7 +241,14 @@ func deviceSetup(ctx context.Context, l *link) {
 		if _, err := fmt.Scanln(&code); err != nil {
 			return
 		}
-		if err := l.pair(ctx, code); err != nil {
+		a.mu.RLock()
+		if a.node != l {
+			a.mu.RUnlock()
+			return
+		}
+		err = l.pair(ctx, code)
+		a.mu.RUnlock()
+		if err != nil {
 			fmt.Println(err)
 			continue
 		}

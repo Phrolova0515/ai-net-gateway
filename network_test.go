@@ -171,6 +171,77 @@ type stubMesh struct {
 	peer Device
 }
 
+type pairingMesh struct {
+	mesh
+	manager Device
+	address string
+}
+
+func (m pairingMesh) info(context.Context) (networkInfo, []Device, error) {
+	return networkInfo{Stage: "Running"}, []Device{m.manager}, nil
+}
+func (m pairingMesh) dial(ctx context.Context, _ Device, _ string) (net.Conn, error) {
+	return (&net.Dialer{}).DialContext(ctx, "tcp", m.address)
+}
+func (m pairingMesh) close() {}
+
+func TestModeChangeWaitsForPairing(t *testing.T) {
+	dir := t.TempDir()
+	manager := Device{ID: "manager", IP: "100.64.0.11", Online: true}
+	board := Device{ID: "board", IP: "100.64.0.12", Online: true}
+	code := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	server := &link{profile: profile{Role: "manager"}, mesh: stubMesh{peer: board}, paired: map[string]Device{}, invite: code, expires: time.Now().Add(time.Minute), path: filepath.Join(dir, "manager.json")}
+	saved, reply := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf := httptest.NewRecorder()
+		server.peerRequest(buf, r)
+		close(saved)
+		select {
+		case <-reply:
+		case <-ctx.Done():
+			return
+		}
+		w.WriteHeader(buf.Code)
+		w.Write(buf.Body.Bytes())
+	}))
+	defer s.Close()
+	life, stop := context.WithCancel(t.Context())
+	defer stop()
+	dev := &link{profile: profile{Role: "device"}, path: filepath.Join(dir, "device.json"), mesh: pairingMesh{manager: manager, address: s.Listener.Addr().String()}, ctx: life, cancel: stop, paired: map[string]Device{}, httpServer: &http.Server{}}
+	a := application{dir: dir, node: dev, active: dev.profile}
+	done := make(chan error, 1)
+	go func() { _, err := a.setup(ctx, edit{Action: "pair", Code: manager.IP + "/" + code}); done <- err }()
+	select {
+	case <-saved:
+	case <-ctx.Done():
+		t.Fatal("manager did not receive pairing request")
+	}
+	switched := make(chan error, 1)
+	go func() { switched <- a.selectMode(profile{Role: "demo"}) }()
+	select {
+	case err := <-switched:
+		close(reply)
+		<-done
+		t.Fatalf("mode changed before device saved its pairing: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(reply)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-switched; err != nil {
+		t.Fatal(err)
+	}
+	for path, peer := range map[string]Device{server.path: board, dev.path: manager} {
+		var persisted map[string]Device
+		if err := loadJSON(path, &persisted); err != nil || persisted[peer.ID] != peer {
+			t.Fatalf("missing pairing in %s: %v", path, err)
+		}
+	}
+}
+
 func TestRetiredLinkCannotPersist(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	d := Device{ID: "old", IP: "100.64.0.4"}

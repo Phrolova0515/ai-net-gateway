@@ -162,7 +162,13 @@ func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 	result.profile = a.active
 	result.Message = a.notice
 	l, g := a.node, a.gateway
-	a.mu.RUnlock()
+	// Keep the selected network alive until both sides have saved the pairing.
+	switch q.Action {
+	case "pair", "forget", "issue", "cancel":
+		defer a.mu.RUnlock()
+	default:
+		a.mu.RUnlock()
+	}
 	if l == nil {
 		return result, nil
 	}
