@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,29 @@ import (
 	"github.com/coder/websocket/wsjson"
 	sshlib "golang.org/x/crypto/ssh"
 )
+
+// Read only the server identification. Never submit a username or credentials.
+func localSSHStatus(ctx context.Context, address string) string {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+	if err != nil {
+		return "unreachable"
+	}
+	defer conn.Close()
+	deadline, _ := ctx.Deadline()
+	if conn.SetDeadline(deadline) != nil {
+		return "unknown"
+	}
+	scan := bufio.NewScanner(io.LimitReader(conn, 4096))
+	for scan.Scan() {
+		line := scan.Text()
+		if strings.HasPrefix(line, "SSH-2.0-") || strings.HasPrefix(line, "SSH-1.99-") {
+			return "responding"
+		}
+	}
+	return "unknown"
+}
 
 // The only SSH destination is this device's existing OpenSSH service.
 // Authorization here does not replace the SSH server's own authentication.

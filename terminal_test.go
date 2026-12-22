@@ -59,6 +59,27 @@ func echoSSH(ln net.Listener, cfg *sshlib.ServerConfig) {
 	}
 }
 
+func TestLocalSSHStatus(t *testing.T) {
+	for banner, want := range map[string]string{"SSH-2.0-test\r\n": "responding", "HTTP/1.1 200 OK\r\n": "unknown"} {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			conn, err := ln.Accept()
+			if err == nil {
+				defer conn.Close()
+				io.WriteString(conn, banner)
+			}
+		}()
+		got := localSSHStatus(t.Context(), ln.Addr().String())
+		ln.Close()
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+}
+
 func TestTerminal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()

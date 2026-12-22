@@ -23,6 +23,10 @@ export interface Device {
     measuredAt: string
   }
 }
+export function latency(ms?: number) {
+  if (ms == null) return '—'
+  return ms < 1 ? '<1 ms' : Math.round(ms) + ' ms'
+}
 export const checks = { system: '系统信息', uptime: '运行时间', disk: '磁盘用量' }
 export const statuses = { done: '已完成', running: '运行中', stopped: '已停止', failed: '失败' }
 export type Check = keyof typeof checks
@@ -57,15 +61,19 @@ export interface UpdateInfo {
   applied?: boolean
 }
 
-if (location.hash) {
-  sessionStorage.setItem('owner', location.hash.slice(1))
-  history.replaceState(null, '', location.pathname)
+let owner = location.hash.slice(1)
+try {
+  if (owner) sessionStorage.setItem('owner', owner)
+  else owner = sessionStorage.getItem('owner') || ''
+} catch {
+  // The launch token still works for this page without web storage.
 }
+if (location.hash) history.replaceState(null, '', location.pathname)
 export async function api<T>(action: string, device = '', user = '', check = ''): Promise<T> {
   return post('/api', { action, device, user, check })
 }
 export function ownerKey() {
-  return sessionStorage.getItem('owner') || ''
+  return owner
 }
 export async function post<T>(path: string, body: object): Promise<T> {
   const response = await fetch(path, {

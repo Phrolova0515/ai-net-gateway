@@ -22,6 +22,43 @@ type quality struct {
 
 type probe func(context.Context, Device) quality
 
+type managerSample struct {
+	peer   Device
+	result *quality
+}
+
+// Only the paired manager may be probed. A new pairing or offline transition
+// invalidates in-flight results even when the same address is reused.
+func (l *link) managerQuality(peers []Device) *quality {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(peers) != 1 || !peers[0].Online || l.probe == nil || l.ctx.Err() != nil {
+		l.managerSample = nil
+		return nil
+	}
+	d := peers[0]
+	if paired, ok := l.paired[d.ID]; !ok || paired.IP != d.IP {
+		return nil
+	}
+	s := l.managerSample
+	if s != nil && s.peer == d && (s.result == nil || time.Since(s.result.Measured) < 30*time.Second) {
+		return s.result
+	}
+	s = &managerSample{peer: d}
+	l.managerSample = s
+	go func() {
+		ctx, cancel := context.WithTimeout(l.ctx, 4*time.Second)
+		defer cancel()
+		q := l.probe(ctx, d)
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.managerSample == s && l.ctx.Err() == nil {
+			s.result = &q
+		}
+	}()
+	return nil
+}
+
 func measured(route string, ms float64) quality {
 	return quality{Route: route, RTT: &ms, Measured: time.Now()}
 }

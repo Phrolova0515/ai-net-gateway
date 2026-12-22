@@ -54,6 +54,7 @@ func TestTwoNodes(t *testing.T) {
 	defer manager.close()
 	board := newNode("device")
 	defer board.close()
+	board.probe = networkProbe(board.mesh.(*tailnet).local)
 	for _, l := range []*link{board, manager} {
 		for {
 			info, ds, err := l.mesh.info(ctx)
@@ -79,6 +80,27 @@ func TestTwoNodes(t *testing.T) {
 	manager.mu.Unlock()
 	if !consumed {
 		t.Fatal("code not consumed")
+	}
+	deviceApp := application{node: board, active: board.profile}
+	limit := time.Now().Add(6 * time.Second)
+	for {
+		state, err := deviceApp.setup(ctx, edit{Action: "status"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if q := state.ManagerQuality; q != nil {
+			if q.RTT == nil || q.Route == "unknown" {
+				t.Fatalf("missing device-side measurement: %+v", q)
+			}
+			break
+		}
+		if time.Now().After(limit) {
+			t.Fatal("missing manager probe")
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if _, err := deviceApp.setup(ctx, edit{Action: "check-ssh"}); err == nil {
+		t.Fatal("SSH check allowed when disabled")
 	}
 	g := newGateway(false)
 	g.discover = manager.discover
@@ -107,6 +129,9 @@ func TestTwoNodes(t *testing.T) {
 	}
 	if err := board.forget(firstID(board)); err != nil {
 		t.Fatal(err)
+	}
+	if state, err := deviceApp.setup(ctx, edit{Action: "status"}); err != nil || state.ManagerQuality != nil {
+		t.Fatal("stale manager sample", state, err)
 	}
 	if _, err := manager.call(ctx, d, peerMessage{Check: "system"}); err == nil {
 		t.Fatal("device revocation ignored")

@@ -30,6 +30,7 @@ import BrandMark from './BrandMark.vue'
 import {
   api,
   checks,
+  latency,
   routes,
   statuses,
   type Check as CheckType,
@@ -126,10 +127,6 @@ function icon(d: Device) {
   if (/server/i.test(d.name)) return Server
   if (/rk3588|jetson|raspberry/i.test(d.name)) return Cpu
   return Monitor
-}
-function latency(ms?: number) {
-  if (ms == null) return '—'
-  return ms < 1 ? '<1 ms' : Math.round(ms) + ' ms'
 }
 function sampleTitle(d: Device) {
   const q = d.quality
@@ -228,9 +225,7 @@ onUnmounted(() => {
 <template>
   <header>
     <div class="wrap bar">
-      <div class="brand">
-        <BrandMark class="brand-logo" />AI Net
-      </div>
+      <div class="brand"><BrandMark class="brand-logo" />AI Net</div>
       <nav>
         <button :class="{ active: !historyPage }" @click="historyPage = false"><Boxes />设备管理</button>
         <button :class="{ active: historyPage }" @click="historyPage = true">

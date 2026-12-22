@@ -3,8 +3,12 @@ import { ref } from 'vue'
 export type Theme = 'light' | 'dark'
 
 function initialTheme(): Theme {
-  const saved = localStorage.getItem('ainet-theme')
-  if (saved === 'light' || saved === 'dark') return saved
+  try {
+    const saved = localStorage.getItem('ainet-theme')
+    if (saved === 'light' || saved === 'dark') return saved
+  } catch {
+    // In restricted WebViews, keep the theme in memory.
+  }
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
 }
 

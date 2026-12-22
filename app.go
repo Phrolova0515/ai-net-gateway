@@ -39,6 +39,8 @@ type setup struct {
 	Repo           string   `json:"repo"`
 	ConfirmStartup bool     `json:"confirmStartup,omitempty"`
 	Paired         []Device `json:"paired"`
+	ManagerQuality *quality `json:"managerQuality,omitempty"`
+	SSHService     string   `json:"sshService,omitempty"`
 	Code           string   `json:"code,omitempty"`
 }
 type edit struct {
@@ -130,11 +132,12 @@ func (a *application) selectMode(p profile) error {
 			return fmt.Errorf("无法启动配对服务：%w", err)
 		}
 		a.node = l
+		l.probe = networkProbe(m.local)
 		if p.Role == "manager" {
 			a.gateway = newGateway(false)
 			a.gateway.discover = l.discover
 			a.gateway.execute = l.execute
-			a.gateway.probe = networkProbe(m.local)
+			a.gateway.probe = l.probe
 		}
 	}
 	a.active = p
@@ -178,6 +181,11 @@ func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 		result.Code, err = l.issue(ctx)
 	case "pair":
 		err = l.pair(ctx, q.Code)
+	case "check-ssh":
+		if l.Role != "device" || !l.SSH {
+			return result, errors.New("设备端未允许 SSH")
+		}
+		result.SSHService = localSSHStatus(ctx, "127.0.0.1:22")
 	case "forget":
 		err = l.forget(q.ID)
 		if err == nil && g != nil {
@@ -195,6 +203,9 @@ func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 	result.networkInfo, result.Paired, err = l.list(ctx)
 	if err != nil {
 		return result, err
+	}
+	if l.Role == "device" {
+		result.ManagerQuality = l.managerQuality(result.Paired)
 	}
 	l.mu.Lock()
 	if l.invite != "" && time.Now().Before(l.expires) {

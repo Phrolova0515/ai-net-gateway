@@ -233,6 +233,7 @@ nav {
   gap: 2px;
 }
 nav button {
+  white-space: nowrap;
   color: var(--dim);
   height: 32px;
   border-radius: 8px;
@@ -257,6 +258,8 @@ nav button.active {
   color: var(--dim);
 }
 .tools > button {
+  white-space: nowrap;
+  flex-shrink: 0;
   height: 32px;
   padding: 0 11px;
   font-size: 13px;
@@ -935,9 +938,21 @@ details[open] svg {
     grid-template-columns: 1fr;
   }
   .bar {
-    gap: 14px;
+    height: auto;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 0;
+  }
+  nav {
+    order: 3;
+    width: 100%;
+  }
+  nav button {
+    flex: 1;
   }
   .tools {
+    flex-wrap: wrap;
+    justify-content: flex-end;
     gap: 6px;
   }
   .rows {
@@ -975,12 +990,6 @@ details[open] svg {
   }
 }
 @media (max-width: 680px) {
-  .bar {
-    height: auto;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 10px 0;
-  }
   .brand {
     font-size: 17.5px;
     gap: 8px;
@@ -992,16 +1001,15 @@ details[open] svg {
   .tools {
     font-size: 12px;
   }
+  .tools > button {
+    padding-inline: 7px;
+    font-size: 12px;
+  }
   .environment {
     font-size: 11px;
     padding: 4px 8px;
   }
-  nav {
-    order: 3;
-    width: 100%;
-  }
   nav button {
-    flex: 1;
     font-size: 13px;
   }
   .heading {

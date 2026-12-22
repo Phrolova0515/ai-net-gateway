@@ -26,7 +26,7 @@ import {
 } from '@lucide/vue'
 import App from './App.vue'
 import BrandMark from './BrandMark.vue'
-import { post, type Device, type UpdateInfo } from './api'
+import { latency, post, routes, type Device, type UpdateInfo } from './api'
 import { theme, toggleTheme } from './theme'
 
 type Role = 'manager' | 'device' | 'demo' | 'external' | ''
@@ -44,6 +44,8 @@ type Setup = {
   confirmStartup?: boolean
   repo?: string
   paired: Device[]
+  managerQuality?: Device['quality']
+  sshService?: 'responding' | 'unreachable' | 'unknown'
   code?: string
 }
 const data = ref<Setup>()
@@ -57,6 +59,22 @@ const editing = ref(false)
 const code = ref('')
 const invite = ref('')
 const copied = ref('')
+const sshResult = ref('')
+const sshLabels = {
+  responding: '本机 SSH 已响应',
+  unreachable: '无法连接本机端口',
+  unknown: '未收到 SSH 标识',
+}
+const stale = ref(false)
+const managerOnline = computed(() => !stale.value && data.value?.paired[0]?.online)
+const linkSample = computed(() => (managerOnline.value ? data.value?.managerQuality : undefined))
+const linkLabel = computed(() => {
+  if (stale.value) return '状态未知'
+  if (!managerOnline.value) return '等待管理端上线'
+  const q = linkSample.value
+  if (!q) return '正在探测'
+  return q.rttMs == null ? routes[q.route] : routes[q.route] + ' · ' + latency(q.rttMs)
+})
 const controlLabel = computed(() => {
   const c = data.value?.control
   if (!c) return 'Tailscale'
@@ -125,6 +143,12 @@ async function update(action = 'status', args: object = {}) {
       invite.value = ''
       pairModal.value?.close()
     }
+    if (action === 'choose' || !next.ssh || next.paired[0]?.id !== data.value?.paired[0]?.id)
+      sshResult.value = ''
+    if (next.sshService)
+      sshResult.value =
+        sshLabels[next.sshService] + ' · ' + new Date().toLocaleTimeString('zh-CN', { hour12: false })
+    stale.value = false
     data.value = next
     if (next.confirmStartup && !confirmedStartup) {
       await nextTick()
@@ -133,6 +157,7 @@ async function update(action = 'status', args: object = {}) {
     }
     if (error.value.startsWith('无法连接')) error.value = ''
   } catch (e) {
+    if (passive && rev === revision) stale.value = true
     if (rev === revision)
       error.value =
         e instanceof TypeError ? '无法连接本机服务，请重新打开 AI Net。' : (e as Error).message
@@ -270,9 +295,7 @@ onUnmounted(() => clearInterval(timer))
   <div v-else class="welcome">
     <header class="welcome-header">
       <div class="wrap bar">
-        <div class="brand">
-          <BrandMark class="brand-logo" />AI Net
-        </div>
+        <div class="brand"><BrandMark class="brand-logo" />AI Net</div>
         <div class="tools">
           <button
             class="icon-toggle"
@@ -291,7 +314,9 @@ onUnmounted(() => clearInterval(timer))
           </button>
           <button v-if="editing" @click="back"><ArrowLeft />返回{{ roles[data!.role] }}</button>
           <button v-else-if="data?.role" @click="settings"><Settings2 />切换模式</button>
-          <button v-else @click="post('/setup', { action: 'quit' }).catch(() => {})"><Power />退出</button>
+          <button v-else @click="post('/setup', { action: 'quit' }).catch(() => {})">
+            <Power />退出
+          </button>
         </div>
       </div>
     </header>
@@ -358,9 +383,11 @@ onUnmounted(() => clearInterval(timer))
             <div>
               <div class="node-name-row">
                 <h2>{{ data.name }}</h2>
-                <span class="pill live-pill">运行中</span>
+                <span class="pill" :class="stale ? 'muted-pill' : 'live-pill'">{{
+                  stale ? '状态未知' : '运行中'
+                }}</span>
               </div>
-              <small>{{ roles[data.role] }} · 后台常驻就绪</small>
+              <small>{{ roles[data.role] }}</small>
             </div>
           </div>
           <button
@@ -375,7 +402,7 @@ onUnmounted(() => clearInterval(timer))
           </button>
         </div>
 
-        <div class="topo-card" :class="{ active: data.paired[0].online }">
+        <div class="topo-card" :class="{ active: linkSample?.rttMs != null }">
           <div class="topo-node">
             <span class="topo-glyph local"><Server /></span>
             <div>
@@ -384,25 +411,25 @@ onUnmounted(() => clearInterval(timer))
             </div>
           </div>
           <div class="topo-link">
-            <span class="topo-badge">{{
-              data.paired[0].online ? 'WireGuard 已互联' : '等待管理端上线'
-            }}</span>
+            <span
+              class="topo-badge"
+              :title="
+                linkSample
+                  ? '最近探测 ' + new Date(linkSample.measuredAt).toLocaleTimeString('zh-CN')
+                  : undefined
+              "
+              >{{ linkLabel }}</span
+            >
             <svg class="topo-svg" viewBox="0 0 160 14" preserveAspectRatio="none" aria-hidden="true">
-              <line
-                x1="4"
-                y1="7"
-                x2="156"
-                y2="7"
-                :class="{ flowing: data.paired[0].online }"
-              />
+              <line x1="4" y1="7" x2="156" y2="7" :class="{ flowing: linkSample?.rttMs != null }" />
             </svg>
           </div>
           <div class="topo-node right">
             <div>
               <strong :title="data.paired[0].name">{{ data.paired[0].name }}</strong>
-              <span class="peer-state" :class="{ online: data.paired[0].online }">
+              <span class="peer-state" :class="{ online: managerOnline }">
                 <span class="dot-wrap"><i class="dot-pulse" /><i class="dot-core" /></span>
-                {{ data.paired[0].online ? '管理端在线' : '管理端离线' }}
+                {{ stale ? '状态未知' : managerOnline ? '管理端在线' : '管理端离线' }}
               </span>
             </div>
             <span class="topo-glyph peer"><MonitorCog /></span>
@@ -416,9 +443,18 @@ onUnmounted(() => clearInterval(timer))
           </div>
           <div class="prop-row">
             <span>SSH 交互终端</span>
-            <span class="pill" :class="data.ssh ? 'live-pill' : 'muted-pill'">{{
-              data.ssh ? '已允许 · 127.0.0.1:22' : '未启用'
-            }}</span>
+            <span v-if="!data.ssh" class="pill muted-pill">未允许</span>
+            <div v-else class="ssh-test">
+              <span class="prop-val">{{ sshResult || '已允许 · 服务未检测' }}</span>
+              <button
+                class="link"
+                type="button"
+                :disabled="pending || stale"
+                @click="update('check-ssh')"
+              >
+                检测本机 SSH
+              </button>
+            </div>
           </div>
           <div class="prop-row">
             <span>授权只读检查</span>
@@ -426,7 +462,7 @@ onUnmounted(() => clearInterval(timer))
           </div>
           <div class="prop-row">
             <span>后台保活</span>
-            <span class="prop-dim">关闭窗口后继续在托盘运行</span>
+            <span class="prop-dim">保持 AI Net 进程运行以接受连接</span>
           </div>
         </div>
 

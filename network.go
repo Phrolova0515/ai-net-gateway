@@ -177,20 +177,22 @@ const (
 
 type link struct {
 	profile
-	mesh        mesh
-	path        string
-	mu          sync.Mutex
-	paired      map[string]Device
-	pairing     bool
-	invite      string
-	inviteFails int
-	expires     time.Time
-	checkSem    chan struct{}
-	sshSem      chan struct{}
-	httpServer  *http.Server
-	terminal    net.Listener
-	ctx         context.Context
-	cancel      context.CancelFunc
+	mesh          mesh
+	path          string
+	mu            sync.Mutex
+	paired        map[string]Device
+	probe         probe
+	managerSample *managerSample
+	pairing       bool
+	invite        string
+	inviteFails   int
+	expires       time.Time
+	checkSem      chan struct{}
+	sshSem        chan struct{}
+	httpServer    *http.Server
+	terminal      net.Listener
+	ctx           context.Context
+	cancel        context.CancelFunc
 }
 
 func newLink(p profile, m mesh, path string) (*link, error) {
@@ -258,6 +260,7 @@ func (l *link) update(d Device, remove bool) error {
 		return err
 	}
 	l.paired = next
+	l.managerSample = nil
 	return nil
 }
 func (l *link) forget(id string) error {
