@@ -1,73 +1,83 @@
+<div align="center">
+
+<img src="public/favicon.svg" width="76" height="76" alt="AI Net Logo" />
+
 # AI Net
 
-AI Net 是一个跨网络管理开发板、电脑和服务器的桌面网关。
+**跨网络管理开发板、电脑与服务器的轻量级桌面网关**
 
-同一平台使用同一个程序。首次打开选择管理端或设备端，以后可用“切换模式”重新选择。想离线看看界面，可以先选“先用模拟设备体验”。
+内置组网 · 一次性配对 · 实时 P2P/DERP 延迟探测 · 安全只读检查 · 内置 SSH 终端 · 签名自动更新
 
-| 系统 | 打开方式 |
-| --- | --- |
-| Windows x64 | 双击 `bin\ainet.exe`。需要系统 WebView2 运行时 |
-| Apple Silicon | 解压 `bin/AI-Net-macOS-arm64.zip`，打开 AI Net.app。构建包未经 Apple 公证，尚未实机验证 |
-| Linux ARM64 | 开发板运行 `chmod +x ainet-linux-arm64`，然后运行 `./ainet-linux-arm64 -mode device` |
-| Linux x86-64 | 主机运行 `chmod +x ainet-linux-amd64`，然后运行 `./ainet-linux-amd64 -mode device` |
+[前往 Releases 下载最新版本](https://github.com/Phrolova0515/ai-net-gateway/releases/latest)
 
-桌面窗口关闭后可从 Windows 托盘或 macOS 菜单栏重新打开或退出。再次启动会唤起当前实例。Linux 使用终端模式，进程需要保持运行。本版没有改动系统开机启动项。
+<br />
 
-## 首次连接
+<img src="docs/console-dark.png" alt="AI Net 管理端控制台（深色模式）" width="960" />
 
-1. 在控制电脑上选“管理端”，在获准接入的机器上选“设备端”。各端使用内置的 Tailscale 组网，按提示登录同一个网络，无需安装单独的 Tailscale 客户端。公司主机需符合公司的接入规定。
-2. 如使用自建 Headscale，两端都填同一 HTTPS 协调地址。Linux 启动时加 `-control https://你的服务器地址`。无图形界面的主机会在终端打印组网认证网址，可以在另一台电脑的浏览器完成认证。
-3. 在管理端点“配对设备”，把十分钟内有效的一次性配对码输入设备端。双方应允许组网内的 TCP 17810 通信。无需在公网映射端口。
-4. 管理端选择设备，授权本次会话后即可检查系统信息、运行时间和磁盘用量。不同设备可以并行。解除配对时两端分别移除记录。设备身份或虚拟 IP 变化时需要重新配对。
+</div>
 
-设备列表显示最近一次组网探测的路径和往返延迟，包括 P2P 直连、DERP 中继和节点中继。控制台可见时约每 30 秒测量一次，也可以点击“刷新”。探测使用 Tailscale DISCO，耗时与 SSH 命令执行时间无关。探测超时的设备仍可能在线。演示模式使用模拟数据。
+---
 
-设备端也会测量到已配对管理端的路径和往返延迟，单独显示管理端的在线状态。允许 SSH 后，可点击“检测本机 SSH”检查 `127.0.0.1:22` 是否返回 SSH 服务标识。检测不提交登录凭据，结果仅代表检测时的本机服务状态。
+## 下载与启动
 
-## SSH 与人工接管
+从 [GitHub Releases](https://github.com/Phrolova0515/ai-net-gateway/releases/latest) 下载对应系统的程序。**同一平台仅需一个文件**，首次打开选择角色，随时可在右上角「切换模式」。
 
-需要交互终端时，在设备端勾选允许 SSH，Linux 在启动参数中加 `-ssh`。设备需已有监听 `127.0.0.1:22` 的 SSH 服务，网络策略需允许管理端访问设备的组网 TCP 17811。AI Net 不会开启系统 SSH 服务或修改防火墙。
+| 平台 | 文件 | 启动方式 |
+| --- | --- | --- |
+| **Windows x64** | `ainet.exe` | 直接双击运行（需系统 WebView2 运行时） |
+| **macOS (Apple Silicon)** | `AI-Net-macOS-arm64.zip` | 解压后打开 `AI Net.app` |
+| **Linux x86-64** | `ainet-linux-amd64` | `chmod +x ainet-linux-amd64 && ./ainet-linux-amd64 -mode device` |
+| **Linux ARM64**（开发板） | `ainet-linux-arm64` | `chmod +x ainet-linux-arm64 && ./ainet-linux-arm64 -mode device` |
 
-管理端点击“人工接管”后打开终端，输入远端 SSH 账号，通过可信渠道核对显示的主机指纹后再输入密码。额外的 SSH 交互认证请求需逐轮确认。仅接受密钥的主机应保持既有认证策略。设备离线或身份变化时终端会关闭，重连将重新验证主机。退出终端后点“交还控制”。接管会阻止网关继续派单，已发出的远端检查可能仍会完成。
+> 桌面端关闭窗口后会驻留在系统托盘 / 菜单栏后台运行；想离线预览界面，可在首页点击 **「先用模拟设备体验」**。
 
-## 命令行
+---
 
-`-headless` 启动本机控制台，管理链接含会话令牌，请妥善保管。监听地址为本机回环地址，7810 被占用时会自动选择空闲端口。`-live` 供已经部署外部 Tailscale 客户端且已核验 SSH 主机密钥的环境使用，走系统 OpenSSH。
+## 快速上手
 
-`-agents` 启用独立的 Agent 访问令牌。只把该令牌通过 `AINET_AGENT_TOKEN` 环境变量交给可信工具。`ainet devices` 列出可操作的设备（控制台完成探测后可能附带可选的 `quality` 字段），`ainet check <id> system` 运行检查，其他检查项为 `uptime` 和 `disk`。结果为 JSON。Agent 接口不提供交互终端或授权权限。尚未内置自动模型调度。
-
-组网身份、模式和配对记录位于当前用户配置目录中的 AI Net 文件夹。授权与最近 100 条任务记录仅保存在进程内。请将设备返回的文本视为不可信输入。
-
-## 检查与自动更新
-
-控制台启动时检查 GitHub 的最新正式版。安装前会重新核对用户看到的版本和发布文件，验证 Ed25519 发布签名及安装包的 SHA-256，然后替换本机程序。退出后重新启动即可使用新版。Windows 会在程序旁创建专用备份目录。下次启动时，桌面端在界面确认启动后、无窗口模式在服务启动后核对新旧文件，再清理备份。
-
-推送 `v主版本.次版本.修订号` 格式的标签（如 `v0.2.0`）或在 GitHub Actions 选择已有标签，会先运行测试和静态检查，再构建并发布。仓库密钥 `AI_NET_SIGNING_KEY` 接受 PEM 格式的 Ed25519 私钥。工作流将对应公钥写入程序，用私钥对仓库名、版本标签和 `SHA256SUMS.txt` 签名，生成 `SHA256SUMS.txt.sig`。私钥应单独保管，切勿提交到代码仓库。
-
-未配置签名的版本和默认本地构建只支持手动下载。首次启用签名或更换密钥时，需要手动安装经过核实、内置新公钥的版本。
-
-macOS 正式版统一分发 `AI-Net-macOS-arm64.zip`。从只支持单文件更新的旧版迁移时，先退出程序并手动替换整个 `AI Net.app`。后续签名更新会一起更换程序、图标和版本信息。独立运行命令行程序时，仅替换该可执行文件。
-
-## 构建
-
-使用 Go 1.27.5、Node.js 24 和 pnpm 11。以下为 Windows PowerShell 示例。构建标签关闭 Tailscale 日志上传、网络流量日志和未使用的 Windows 桌面会话监听。
-
-```powershell
-pnpm install --frozen-lockfile
-pnpm run build
-$tags = 'ts_omit_logtail,ts_omit_netlog,ts_omit_desktop_sessions'
-go test -race -tags $tags ./...
-go vet -tags $tags ./...
-$env:CGO_ENABLED = '0'
-go build -trimpath -tags $tags -ldflags '-H=windowsgui -s -w' -o bin/ainet.exe .
-$env:GOOS = 'darwin'
-$env:GOARCH = 'arm64'
-go build -trimpath -tags $tags -ldflags '-s -w' -o bin/ainet-macos-arm64 .
-$env:GOOS = 'linux'
-foreach ($arch in 'amd64','arm64') {
-    $env:GOARCH = $arch
-    go build -trimpath -tags $tags -ldflags '-s -w' -o "bin/ainet-linux-$arch" .
-}
-Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED
-go run package_mac.go
+```mermaid
+flowchart LR
+    A["1. 选择角色\n控制机选管理端\n被控机选设备端"] --> B["2. 完成组网\n登录同一 Tailscale\n或填写同一 Headscale"]
+    B --> C["3. 一次性配对\n管理端生成配对码\n设备端粘贴确认"]
+    C --> D["4. 开始使用\n只读状态检查\n或人工接管 SSH"]
 ```
+
+### ① 选择角色并组网
+
+打开程序选择 **管理端** 或 **设备端**，无需单独安装 Tailscale 客户端。如需使用自建 Headscale，在设置页展开「使用自建 Headscale」填入同一 `https://` 地址即可（Linux 端加参数 `-control https://你的地址`）。
+
+<img src="docs/welcome.png" alt="AI Net 首次角色选择" width="880" />
+
+### ② 配对与管理设备
+
+1. 两端组网在线后，在管理端点击 **「+ 配对设备」** 生成 10 分钟内有效的一次性配对码。
+2. 在设备端粘贴配对码完成绑定（仅需组网内 TCP `17810` 互通，无需公网端口映射）。
+3. 选中设备点击 **「授权只读检查」**，即可实时查看 P2P 直连 / DERP 中继延迟，并并行执行系统信息、运行时间与磁盘用量检查。支持右上角一键切换浅色 / 深色外观。
+
+<img src="docs/console-light.png" alt="AI Net 管理端控制台（浅色模式）" width="880" />
+
+---
+
+## 常用能力
+
+### 人工接管与内置 SSH 终端
+- 在设备端勾选 **允许 SSH**（Linux 加 `-ssh`，需设备已有监听 `127.0.0.1:22` 的 SSH 服务，并允许组网 TCP `17811`）。
+- 在管理端点击 **「人工接管」→「打开 SSH 终端」**，核对主机指纹后即可交互登录；接管期间网关暂停自动派单，用完点 **「交还控制」**。
+
+### 一键检查与自动更新
+- 点击顶栏版本号入口即可检查 GitHub 最新正式版。
+- 正式版发布包均附带 Ed25519 签名与 SHA-256 校验，点击 **「立即下载更新」** 自动验签替换，退出重启即可切换新版。
+
+### 命令行与 Agent 调用
+
+```bash
+# 无窗口启动本机控制台，并开启独立的 Agent 访问令牌
+ainet -headless -agents
+
+# Agent 工具通过环境变量读取设备列表与执行只读检查（输出 JSON）
+export AINET_AGENT_TOKEN="<启动时生成的令牌>"
+ainet devices
+ainet check <device-id> system   # 支持 system | uptime | disk
+```
+
+> Agent 令牌仅具备已授权设备的只读检查权限，不可触发授权、配对、更新或打开交互终端。配置与配对记录保存在用户配置目录的 `AI Net` 文件夹中，授权与最近 100 条任务记录仅留存在当前会话内存。
