@@ -78,7 +78,7 @@ func releaseAssetName(goos, goarch string) string {
 	case "windows/amd64":
 		return "ainet.exe"
 	case "darwin/arm64":
-		return "ainet-macos-arm64"
+		return "AI-Net-macOS-arm64.zip"
 	case "linux/amd64":
 		return "ainet-linux-amd64"
 	case "linux/arm64":
@@ -292,7 +292,7 @@ func downloadBytes(ctx context.Context, rawURL string, limit int64, checkHost fu
 	return data, nil
 }
 
-func downloadVerifiedBinary(ctx context.Context, rawURL, expectedSHA256, targetDir string, checkHost func(string) bool) (string, error) {
+func downloadVerifiedAsset(ctx context.Context, rawURL, expectedSHA256, targetDir string, checkHost func(string) bool) (string, error) {
 	if checkHost != nil && !checkHost(rawURL) {
 		return "", errors.New("拒绝从非信任地址下载更新包")
 	}
@@ -335,11 +335,6 @@ func downloadVerifiedBinary(ctx context.Context, rawURL, expectedSHA256, targetD
 	got := hex.EncodeToString(h.Sum(nil))
 	if subtle.ConstantTimeCompare([]byte(got), []byte(expectedSHA256)) != 1 {
 		return "", errors.New("更新包 SHA-256 校验失败，已中止安装")
-	}
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(tmpPath, 0755); err != nil {
-			return "", err
-		}
 	}
 	cleanup = false
 	return tmpPath, nil
@@ -386,7 +381,11 @@ func (u updater) apply(ctx context.Context, selection, exePath string) (updateIn
 	if err != nil {
 		return info, err
 	}
-	tmp, err := downloadVerifiedBinary(ctx, info.binaryURL, expected, filepath.Dir(exePath), u.checkHost)
+	target := exePath
+	if u.osName == "darwin" {
+		target = macInstallTarget(exePath)
+	}
+	tmp, err := downloadVerifiedAsset(ctx, info.binaryURL, expected, filepath.Dir(target), u.checkHost)
 	if err != nil {
 		return info, err
 	}
@@ -394,7 +393,12 @@ func (u updater) apply(ctx context.Context, selection, exePath string) (updateIn
 	if err := ctx.Err(); err != nil {
 		return info, err
 	}
-	if err := replaceExecutable(exePath, tmp, u.osName); err != nil {
+	if u.osName == "darwin" {
+		err = installMacArchive(ctx, tmp, target, info.Latest, swapBundle)
+	} else {
+		err = replaceExecutable(exePath, tmp, u.osName)
+	}
+	if err != nil {
 		return info, err
 	}
 	info.Applied = true

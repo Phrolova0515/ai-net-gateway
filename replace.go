@@ -36,6 +36,9 @@ func binaryHash(path string) (string, error) {
 
 func replaceExecutable(exe, tmp, goos string) error {
 	if goos != "windows" {
+		if err := os.Chmod(tmp, 0755); err != nil {
+			return err
+		}
 		return os.Rename(tmp, exe)
 	}
 	return replaceWindows(exe, tmp, os.Rename)
