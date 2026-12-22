@@ -31,10 +31,9 @@ func TestTwoNodes(t *testing.T) {
 	defer control.HTTPTestServer.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 	defer cancel()
-	newNode := func(role string) *link {
+	newNode := func(role, dir string) *link {
 		t.Helper()
 		p := profile{Role: role, Name: "ainet-" + role, Control: control.HTTPTestServer.URL}
-		dir := t.TempDir()
 		m, err := startNetwork(dir, p)
 		if err != nil {
 			t.Fatal(err)
@@ -50,11 +49,15 @@ func TestTwoNodes(t *testing.T) {
 		}
 		return node
 	}
-	manager := newNode("manager")
+	manager := newNode("manager", t.TempDir())
 	defer manager.close()
-	board := newNode("device")
-	defer board.close()
-	board.probe = networkProbe(board.mesh.(*tailnet).local)
+	boardDir := t.TempDir()
+	board := newNode("device", boardDir)
+	defer func() {
+		if board != nil {
+			board.close()
+		}
+	}()
 	for _, l := range []*link{board, manager} {
 		for {
 			info, ds, err := l.mesh.info(ctx)
@@ -80,6 +83,14 @@ func TestTwoNodes(t *testing.T) {
 	manager.mu.Unlock()
 	if !consumed {
 		t.Fatal("code not consumed")
+	}
+	// A power cycle must preserve both the node identity and the pairing.
+	peerID := firstID(board)
+	board.close()
+	board = nil
+	board = newNode("device", boardDir)
+	if peerID == "" || firstID(board) != peerID {
+		t.Fatal("device lost its paired manager on restart")
 	}
 	deviceApp := application{node: board, active: board.profile}
 	limit := time.Now().Add(6 * time.Second)

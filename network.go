@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"tailscale.com/client/local"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 )
 
@@ -195,10 +196,11 @@ type link struct {
 	cancel        context.CancelFunc
 }
 
-func newLink(p profile, m mesh, path string) (*link, error) {
+func newLink(p profile, m *tailnet, path string) (*link, error) {
 	l := &link{
 		profile:  p,
 		mesh:     m,
+		probe:    networkProbe(m.local),
 		path:     path,
 		paired:   map[string]Device{},
 		checkSem: make(chan struct{}, maxDeviceChecks),
@@ -222,8 +224,45 @@ func newLink(p profile, m mesh, path string) (*link, error) {
 		}
 		go l.forwardSSH()
 	}
+	if p.Role == "device" && len(l.paired) == 1 {
+		go l.resumeManager(m.local)
+	}
 	go l.httpServer.Serve(ln)
 	return l, nil
+}
+
+// On a quick reboot the manager can still be sending to a previous session.
+// Initiate traffic from the restarted device once the saved peer is online.
+// DISCO measures the path but does not exercise the IP layer.
+func (l *link) resumeManager(client *local.Client) {
+	delay := 200 * time.Millisecond
+	for attempts := 0; attempts < 3; {
+		_, peers, err := l.list(l.ctx)
+		if err == nil {
+			if len(peers) != 1 || !l.allowed(peers[0]) {
+				return
+			}
+			if peers[0].Online {
+				ip, err := netip.ParseAddr(peers[0].IP)
+				if err != nil {
+					return
+				}
+				attempts++
+				ctx, cancel := context.WithTimeout(l.ctx, 4*time.Second)
+				reply, err := client.Ping(ctx, ip, tailcfg.PingTSMP)
+				cancel()
+				if err == nil && reply != nil && reply.Err == "" {
+					return
+				}
+			}
+		}
+		select {
+		case <-l.ctx.Done():
+			return
+		case <-time.After(delay):
+			delay = min(2*delay, 15*time.Second)
+		}
+	}
 }
 func (l *link) close() {
 	l.mu.Lock()

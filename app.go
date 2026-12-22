@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,13 +70,23 @@ func validateProfile(p profile) error {
 	if len(p.Name) < 1 || len(p.Name) > 63 || invalidName.MatchString(p.Name) || strings.Trim(p.Name, "-") != p.Name {
 		return errors.New("设备名限 1 至 63 位小写字母、数字和中间的短横线")
 	}
-	if p.Control != "" {
-		u, err := url.Parse(p.Control)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
-			return errors.New("请输入有效的 Headscale HTTPS 地址")
-		}
+	if p.Control != "" && !validControlURL(p.Control) {
+		return errors.New("请输入有效的 Headscale HTTPS 地址")
 	}
 	return nil
+}
+
+func validControlURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		strings.ContainsAny(raw, "?#") || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if u.Port() == "" {
+		return true
+	}
+	port, err := strconv.ParseUint(u.Port(), 10, 16)
+	return err == nil && port > 0
 }
 func (a *application) profileFile() string { return filepath.Join(a.dir, "profile.json") }
 func (a *application) stop() {
@@ -132,7 +143,6 @@ func (a *application) selectMode(p profile) error {
 			return fmt.Errorf("无法启动配对服务：%w", err)
 		}
 		a.node = l
-		l.probe = networkProbe(m.local)
 		if p.Role == "manager" {
 			a.gateway = newGateway()
 			a.gateway.discover = l.discover
