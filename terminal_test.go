@@ -156,6 +156,10 @@ func TestTerminalKeyboardInteractive(t *testing.T) {
 			if err != nil || len(answers) != 1 || answers[0] != "fixture" {
 				return nil, errors.New("not authorized")
 			}
+			answers, err = client(c.User(), "Second factor", []string{"Verification code:"}, []bool{false})
+			if err != nil || len(answers) != 1 || answers[0] != "one-time" {
+				return nil, errors.New("missing second factor")
+			}
 			return nil, nil
 		},
 	}
@@ -193,6 +197,16 @@ func TestTerminalKeyboardInteractive(t *testing.T) {
 		t.Fatal("host identity", err)
 	}
 	if err := wsjson.Write(ctx, c, terminalMessage{Confirm: msg.Fingerprint, Password: "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	var challenge struct {
+		Prompts     []string
+		Instruction string
+	}
+	if err := wsjson.Read(ctx, c, &challenge); err != nil || len(challenge.Prompts) != 1 || challenge.Prompts[0] != "Verification code:" || challenge.Instruction != "Second factor" {
+		t.Fatal("unexpected SSH prompt", err, challenge)
+	}
+	if err := wsjson.Write(ctx, c, terminalMessage{Answers: []string{"one-time"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := wsjson.Read(ctx, c, &msg); err != nil || !msg.Ready {

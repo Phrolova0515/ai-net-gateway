@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -71,6 +72,7 @@ func (l *link) forwardSSH() {
 
 type terminalMessage struct {
 	Token, Device, User, Password, Confirm, Input string
+	Answers                                       []string
 	Cols, Rows                                    int
 }
 
@@ -158,6 +160,16 @@ func (l *link) terminalSession(w http.ResponseWriter, r *http.Request, g *gatewa
 	auth, finish := context.WithTimeout(ctx, 90*time.Second)
 	defer finish()
 	var response terminalMessage
+	// Only a single password request may consume the confirmed secret.
+	takePassword := func() (string, error) {
+		p := response.Password
+		response.Password = ""
+		if p == "" {
+			return "", errors.New("需要重新确认 SSH 密码")
+		}
+		return p, nil
+	}
+	rounds := 0
 	cfg := &sshlib.ClientConfig{User: hello.User,
 		HostKeyCallback: func(_ string, _ net.Addr, key sshlib.PublicKey) error {
 			fingerprint := sshlib.FingerprintSHA256(key)
@@ -167,15 +179,27 @@ func (l *link) terminalSession(w http.ResponseWriter, r *http.Request, g *gatewa
 			return nil
 		},
 		Auth: []sshlib.AuthMethod{
-			sshlib.PasswordCallback(func() (string, error) { return response.Password, nil }),
-			sshlib.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
+			sshlib.PasswordCallback(takePassword),
+			sshlib.KeyboardInteractive(func(_, instruction string, questions []string, echo []bool) ([]string, error) {
 				if len(questions) == 0 {
 					return nil, nil
 				}
-				if len(questions) == 1 && response.Password != "" {
-					return []string{response.Password}, nil
+				rounds++
+				if rounds > 8 || len(questions) > 8 || len(echo) != len(questions) {
+					return nil, errors.New("SSH 认证请求无效")
 				}
-				return nil, errors.New("不支持多步交互认证")
+				if rounds == 1 && len(questions) == 1 && !echo[0] && instruction == "" &&
+					strings.EqualFold(strings.TrimSpace(questions[0]), "Password:") && response.Password != "" {
+					p, err := takePassword()
+					return []string{p}, err
+				}
+				response.Password = ""
+				var reply terminalMessage
+				if wsjson.Write(auth, c, map[string]any{"prompts": questions, "instruction": instruction}) != nil ||
+					wsjson.Read(auth, c, &reply) != nil || len(reply.Answers) != len(questions) {
+					return nil, errors.New("未完成 SSH 交互认证")
+				}
+				return reply.Answers, nil
 			}),
 		}}
 	raw, chans, reqs, err := sshlib.NewClientConn(conn, d.IP, cfg)

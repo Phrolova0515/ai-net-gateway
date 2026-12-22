@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -166,6 +169,36 @@ func TestPickAddrPrefersIPv4(t *testing.T) {
 type stubMesh struct {
 	mesh
 	peer Device
+}
+
+func TestRetiredLinkCannotPersist(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	d := Device{ID: "old", IP: "100.64.0.4"}
+	l := &link{ctx: ctx, path: filepath.Join(t.TempDir(), "pairings.json"), paired: map[string]Device{d.ID: d}}
+	cancel()
+	if l.allowed(d) || l.forget(d.ID) == nil {
+		t.Fatal("retired link still active")
+	}
+	if _, err := os.Stat(l.path); !os.IsNotExist(err) {
+		t.Fatal("stale pairing persisted", err)
+	}
+}
+
+type busyMesh struct {
+	mesh
+	address string
+}
+
+func (m busyMesh) dial(ctx context.Context, _ Device, _ string) (net.Conn, error) {
+	return (&net.Dialer{}).DialContext(ctx, "tcp", m.address)
+}
+func TestBusyDeviceMessage(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTooManyRequests) }))
+	defer s.Close()
+	l := link{mesh: busyMesh{address: s.Listener.Addr().String()}}
+	if _, err := l.call(t.Context(), Device{}, peerMessage{Check: "system"}); err == nil || !strings.Contains(err.Error(), "设备正忙") {
+		t.Fatal(err)
+	}
 }
 
 func (s stubMesh) identify(context.Context, string) (Device, error) { return s.peer, nil }

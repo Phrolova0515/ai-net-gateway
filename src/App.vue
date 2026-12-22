@@ -41,7 +41,8 @@ import {
 const ShellTerminal = defineAsyncComponent(() => import('./Terminal.vue'))
 const props = defineProps<{ embedded: boolean; paired: string }>()
 defineEmits<{ forget: [device: Device] }>()
-const showTerminal = ref(false)
+const terminalDevice = ref<Device>()
+const session = ref(0)
 watch(
   () => props.paired,
   () => sync('refresh'),
@@ -71,25 +72,41 @@ const list = computed(() =>
 )
 const device = computed(() => list.value.find((d) => d.id === selected.value) || list.value[0])
 const latest = computed(() => state.value.jobs.find((j) => j.device === device.value?.id))
-const busy = computed(() => device.value?.busy || (device.value ? pending.value.has(device.value.id) : false))
+const busy = computed(
+  () => device.value?.busy || (device.value ? pending.value.has(device.value.id) : false),
+)
 const login = computed(() =>
-  device.value ? 'ssh -F none -o StrictHostKeyChecking=yes -l ' + device.value.user + ' ' + device.value.ip : '',
+  device.value
+    ? 'ssh -F none -o StrictHostKeyChecking=yes -l ' + device.value.user + ' ' + device.value.ip
+    : '',
 )
 watch(
   () => device.value?.id,
-  (id, prev) => {
+  (id) => {
     if (id) selected.value = id
-    if (showTerminal.value && prev && state.value.devices.some((d) => d.id === prev && d.manual)) {
-      return
-    }
-    showTerminal.value = false
+    terminalDevice.value = undefined
     username.value = ''
     copied.value = ''
     check.value = 'system'
   },
 )
+watch(device, (current) => {
+  const opened = terminalDevice.value
+  if (
+    opened &&
+    (!current?.manual ||
+      !current.online ||
+      !current.supported ||
+      current.id !== opened.id ||
+      current.ip !== opened.ip ||
+      current.name !== opened.name ||
+      current.user !== opened.user)
+  ) {
+    terminalDevice.value = undefined
+  }
+})
 function closeTerminal() {
-  showTerminal.value = false
+  terminalDevice.value = undefined
   sync()
 }
 function resetFilter() {
@@ -352,10 +369,16 @@ onUnmounted(() => {
                   : '请在本机终端中执行下方命令，退出 SSH 后再交还控制。'
             }}
           </p>
-          <button class="outline" v-if="embedded" :disabled="busy" @click="showTerminal = true">
+          <button class="outline" v-if="embedded" :disabled="busy" @click="terminalDevice = device">
             <Terminal />打开 SSH 终端
           </button>
-          <ShellTerminal v-if="embedded && showTerminal" :device="device" @close="closeTerminal" />
+          <ShellTerminal
+            v-if="embedded && terminalDevice"
+            :key="session"
+            :device="terminalDevice"
+            @retry="session++"
+            @close="closeTerminal"
+          />
           <div v-if="!state.demo && !embedded" class="output-box">
             <pre>{{ login }}</pre>
             <button @click="copy('login', login)">

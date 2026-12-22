@@ -6,11 +6,13 @@ import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { ownerKey, type Device } from './api'
 const props = defineProps<{ device: Device }>()
-defineEmits<{ close: [] }>()
+defineEmits<{ close: []; retry: [] }>()
 const modal = ref<HTMLDialogElement>()
 const screen = ref<HTMLElement>()
 const user = ref('')
 const password = ref('')
+const challenge = ref<{ prompts: string[]; instruction: string }>()
+const answers = ref<string[]>([])
 const fingerprint = ref('')
 const failure = ref('')
 const busy = ref(false)
@@ -31,15 +33,6 @@ function send(payload: object) {
     ws.send(JSON.stringify(payload))
   }
 }
-function reset() {
-  ws?.close()
-  ws = undefined
-  failure.value = ''
-  fingerprint.value = ''
-  password.value = ''
-  busy.value = false
-  ready.value = false
-}
 onMounted(() => {
   modal.value!.showModal()
   term.open(screen.value!)
@@ -55,6 +48,11 @@ function connect() {
   if (busy.value) return
   busy.value = true
   failure.value = ''
+  if (challenge.value) {
+    send({ answers: answers.value })
+    answers.value = []
+    return
+  }
   if (fingerprint.value) {
     send({ confirm: fingerprint.value, password: password.value })
     password.value = ''
@@ -63,13 +61,10 @@ function connect() {
   ws = new WebSocket('ws://' + location.host + '/terminal')
   ws.binaryType = 'arraybuffer'
   ws.onopen = () => {
-    const dims = fit.proposeDimensions()
     send({
       token: ownerKey(),
       device: props.device.id,
       user: user.value,
-      cols: dims?.cols || 0,
-      rows: dims?.rows || 0,
     })
   }
   ws.onmessage = (e) => {
@@ -81,23 +76,36 @@ function connect() {
     busy.value = false
     if (msg.error) failure.value = msg.error
     if (msg.fingerprint) fingerprint.value = msg.fingerprint
+    if (msg.prompts) {
+      challenge.value = msg
+      answers.value = msg.prompts.map(() => '')
+    }
     if (msg.ready) {
+      challenge.value = undefined
       ready.value = true
       requestAnimationFrame(() => {
+        if (!ready.value) return
         fit.fit()
+        send({ cols: term.cols, rows: term.rows })
         term.focus()
       })
     }
   }
   ws.onclose = () => {
+    answers.value = []
+    password.value = ''
     busy.value = false
     failure.value ||= ready.value ? '终端会话已结束。' : '连接已关闭，请检查设备端设置后重试。'
     ready.value = false
   }
 }
 onUnmounted(() => {
+  ready.value = false
   resize.disconnect()
-  ws?.close()
+  if (ws) {
+    ws.onmessage = ws.onopen = ws.onclose = null
+    ws.close()
+  }
   term.dispose()
 })
 </script>
@@ -109,12 +117,21 @@ onUnmounted(() => {
     </div>
     <div v-if="failure" class="enrollment">
       <div class="alert">{{ failure }}</div>
-      <button class="outline" type="button" @click="reset">重新连接</button>
+      <button class="outline" type="button" @click="$emit('retry')">重新连接</button>
     </div>
     <form v-else-if="!ready" class="enrollment" @submit.prevent="connect">
-      <label v-if="!fingerprint"
+      <template v-if="challenge">
+        <p>来自 {{ device.name }} 的 SSH 认证请求</p>
+        <p v-if="challenge.instruction">{{ challenge.instruction }}</p>
+        <label v-for="(prompt, i) in challenge.prompts" :key="i">
+          {{ prompt || '认证信息' }}
+          <input v-model="answers[i]" type="password" autocomplete="off" required :disabled="busy" />
+        </label>
+      </template>
+      <label v-else-if="!fingerprint"
         >设备 SSH 用户名<input
           v-model.trim="user"
+          :disabled="busy"
           pattern="[a-zA-Z_][a-zA-Z0-9_.\-]{0,62}"
           required
           autofocus
@@ -123,11 +140,18 @@ onUnmounted(() => {
         <p>请通过可信渠道核对 {{ device.name }} 的 SSH 主机指纹，确认一致后再输入密码。</p>
         <code class="paircode">{{ fingerprint }}</code>
         <label
-          >{{ user }} 的 SSH 密码<input type="password" required autocomplete="off" v-model="password"
+          >{{ user }} 的 SSH 密码<input
+            type="password"
+            required
+            autocomplete="off"
+            :disabled="busy"
+            v-model="password"
         /></label>
       </template>
       <button class="primary" :disabled="busy">
-        {{ busy ? '正在连接…' : fingerprint ? '确认指纹并登录' : '获取主机指纹' }}
+        {{
+          busy ? '正在连接…' : challenge ? '提交认证' : fingerprint ? '确认指纹并登录' : '获取主机指纹'
+        }}
       </button>
     </form>
     <div v-show="ready" class="ssh-screen" ref="screen"></div>

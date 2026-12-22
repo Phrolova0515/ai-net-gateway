@@ -224,7 +224,9 @@ func newLink(p profile, m mesh, path string) (*link, error) {
 	return l, nil
 }
 func (l *link) close() {
+	l.mu.Lock()
 	l.cancel()
+	l.mu.Unlock()
 	l.httpServer.Close()
 	if l.terminal != nil {
 		l.terminal.Close()
@@ -235,9 +237,14 @@ func (l *link) allowed(d Device) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	p, ok := l.paired[d.ID]
-	return ok && p.IP == d.IP
+	return ok && p.IP == d.IP && (l.ctx == nil || l.ctx.Err() == nil)
 }
+
+// The caller holds l.mu so retirement and persistence cannot cross.
 func (l *link) update(d Device, remove bool) error {
+	if l.ctx != nil && l.ctx.Err() != nil {
+		return errors.New("组网已切换，请刷新后重试")
+	}
 	next := make(map[string]Device)
 	for id, p := range l.paired {
 		if id != d.ID {
@@ -378,6 +385,9 @@ func (l *link) call(ctx context.Context, d Device, msg peerMessage) (string, err
 		return "", errors.New("设备连接失败，请检查两端的网络状态和访问权限")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return "", errors.New("设备正忙，请稍后重试")
+	}
 	if resp.StatusCode != 200 {
 		return "", errors.New("对端拒绝请求，请检查配对码、配对状态和权限")
 	}

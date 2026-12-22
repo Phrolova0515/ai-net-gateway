@@ -154,10 +154,10 @@ func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 		}
 	}
 	a.mu.RLock()
+	defer a.mu.RUnlock()
 	result.profile = a.active
 	result.Message = a.notice
 	l, g := a.node, a.gateway
-	a.mu.RUnlock()
 	if l == nil {
 		return result, nil
 	}
