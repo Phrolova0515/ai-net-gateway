@@ -104,7 +104,7 @@ func TestTerminal(t *testing.T) {
 	}
 	defer ln.Close()
 	go echoSSH(ln, cfg)
-	g := newGateway(true)
+	g := fixtureGateway()
 	if err := g.refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestTerminalKeyboardInteractive(t *testing.T) {
 	}
 	defer ln.Close()
 	go echoSSH(ln, cfg)
-	g := newGateway(true)
+	g := fixtureGateway()
 	if err := g.refresh(ctx); err != nil {
 		t.Fatal(err)
 	}

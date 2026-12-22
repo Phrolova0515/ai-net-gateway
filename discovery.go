@@ -90,13 +90,3 @@ func parseStatus(data []byte) ([]Device, error) {
 	sort.Slice(devices, func(i, j int) bool { return devices[i].Name < devices[j].Name })
 	return devices, nil
 }
-
-func demoDevices(context.Context) ([]Device, error) {
-	return []Device{
-		{"rk3588", "RK3588", "Linux", "100.64.0.11", true},
-		{"jetson", "Jetson", "Linux", "100.64.0.12", true},
-		{"workstation", "Workstation", "Windows", "100.64.0.21", true},
-		{"gpu-server", "GPU-Server", "Linux", "100.64.0.22", true},
-		{"raspberry-pi", "Raspberry Pi", "Linux", "100.64.0.31", false},
-	}, nil
-}

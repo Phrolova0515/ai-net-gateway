@@ -42,7 +42,6 @@ export interface Job {
   output: string
 }
 export interface State {
-  demo: boolean
   devices: Device[]
   jobs: Job[]
   warning: string

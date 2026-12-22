@@ -70,7 +70,7 @@ func main() {
 		attachConsole()
 	}
 	headless := flag.Bool("headless", runtime.GOOS == "linux", "在后台运行本地服务")
-	role := flag.String("mode", "", "manager / device / demo")
+	role := flag.String("mode", "", "manager / device")
 	name := flag.String("name", defaultName(), "组网名称")
 	control := flag.String("control", "", "Headscale HTTPS 地址")
 	terminal := flag.Bool("ssh", false, "允许已配对的管理端连接本机 SSH 服务")
@@ -269,7 +269,7 @@ func client(args []string, host string) {
 	}
 	key := os.Getenv("AINET_AGENT_TOKEN")
 	if key == "" {
-		key = "demo-agent"
+		log.Fatal("请设置本次会话的 AINET_AGENT_TOKEN")
 	}
 	body, _ := json.Marshal(r)
 	req, _ := http.NewRequest("POST", "http://"+host+"/api", bytes.NewReader(body))

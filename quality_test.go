@@ -39,7 +39,7 @@ func TestPingQuality(t *testing.T) {
 }
 
 func TestProbeLifecycle(t *testing.T) {
-	g := newGateway(false)
+	g := newGateway()
 	online := Device{ID: "board", Online: true}
 	g.devices = []Device{online, {ID: "offline"}}
 	started := make(chan Device, 4)
@@ -86,7 +86,7 @@ func TestProbeLifecycle(t *testing.T) {
 }
 
 func TestPendingMeasureCoversNewDevice(t *testing.T) {
-	g := newGateway(false)
+	g := newGateway()
 	first := Device{ID: "board-1", Online: true}
 	second := Device{ID: "board-2", Online: true}
 	g.devices = []Device{first}

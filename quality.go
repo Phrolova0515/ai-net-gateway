@@ -114,20 +114,6 @@ func networkProbe(client *local.Client) probe {
 	}
 }
 
-func demoQuality(d Device) quality {
-	switch d.ID {
-	case "rk3588":
-		return measured("direct", 12)
-	case "jetson":
-		return measured("direct", 23)
-	case "workstation":
-		return measured("derp", 86)
-	case "gpu-server":
-		return measured("peer-relay", 41)
-	}
-	return quality{Route: "unavailable", Measured: time.Now()}
-}
-
 // Only a console refresh schedules probes. Job execution and Agent polling
 // can read the results without creating any extra network traffic.
 func (g *gateway) measure() {
@@ -141,11 +127,6 @@ func (g *gateway) measure() {
 	var queue []Device
 	for _, d := range g.devices {
 		if !d.Online {
-			continue
-		}
-		if g.demo {
-			q := demoQuality(d)
-			g.samples[d] = &q
 			continue
 		}
 		queue = append(queue, d)

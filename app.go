@@ -102,7 +102,7 @@ func (a *application) stop() {
 func (a *application) selectMode(p profile) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if p.Role != "" && p.Role != "demo" && p.Role != "external" {
+	if p.Role != "" && p.Role != "external" {
 		if err := validateProfile(p); err != nil {
 			return err
 		}
@@ -118,8 +118,8 @@ func (a *application) selectMode(p profile) error {
 	a.stop()
 	switch p.Role {
 	case "":
-	case "demo", "external":
-		a.gateway = newGateway(p.Role == "demo")
+	case "external":
+		a.gateway = newGateway()
 	default:
 		dir := filepath.Join(a.dir, fmt.Sprintf("%s-%x", p.Role, sha256.Sum256([]byte(p.Control))))
 		m, err := startNetwork(dir, p)
@@ -134,7 +134,7 @@ func (a *application) selectMode(p profile) error {
 		a.node = l
 		l.probe = networkProbe(m.local)
 		if p.Role == "manager" {
-			a.gateway = newGateway(false)
+			a.gateway = newGateway()
 			a.gateway.discover = l.discover
 			a.gateway.execute = l.execute
 			a.gateway.probe = l.probe
@@ -143,9 +143,6 @@ func (a *application) selectMode(p profile) error {
 	a.active = p
 	if p.Role == "external" {
 		return nil
-	}
-	if p.Role == "demo" {
-		p = profile{}
 	}
 	if err := saveJSON(a.profileFile(), p); err != nil {
 		a.stop()
@@ -362,11 +359,7 @@ func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			node.terminalSession(w, r, g, a.owner)
 			return
 		}
-		agent := a.agent
-		if g.demo {
-			agent = "demo-agent"
-		}
-		handler(g, a.addr, a.owner, agent, a.files).ServeHTTP(w, r)
+		handler(g, a.addr, a.owner, a.agent, a.files).ServeHTTP(w, r)
 	default:
 		a.files.ServeHTTP(w, r)
 	}

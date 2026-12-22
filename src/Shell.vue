@@ -4,9 +4,7 @@ import {
   MonitorCog,
   Server,
   ArrowRight,
-  ChevronRight,
   ArrowLeft,
-  Laptop,
   RefreshCw,
   Copy,
   Check,
@@ -29,7 +27,7 @@ import BrandMark from './BrandMark.vue'
 import { latency, post, routes, type Device, type UpdateInfo } from './api'
 import { theme, toggleTheme } from './theme'
 
-type Role = 'manager' | 'device' | 'demo' | 'external' | ''
+type Role = 'manager' | 'device' | 'external' | ''
 type Setup = {
   role: Role
   name: string
@@ -98,14 +96,12 @@ const updateLabel = computed(() =>
 const status = computed(() => data.value?.stage === 'Running')
 const hasConsole = computed(
   () =>
-    data.value?.role === 'demo' ||
     data.value?.role === 'external' ||
     (data.value?.role === 'manager' && status.value),
 )
 const roles = {
   manager: '管理端',
   device: '设备端',
-  demo: '演示模式',
   external: '外部组网',
   '': '选择模式',
 }
@@ -350,9 +346,6 @@ onUnmounted(() => clearInterval(timer))
             <span class="cta">接入管理端<ArrowRight /></span>
           </button>
         </div>
-        <button class="demo-link" :disabled="pending" @click="update('choose', { role: 'demo' })">
-          <Laptop />先用模拟设备体验<ChevronRight />
-        </button>
       </template>
       <form v-else class="panel enrollment" @submit.prevent="choose">
         <button class="link" type="button" @click="select('')"><ArrowLeft />重新选择</button>
@@ -495,7 +488,7 @@ onUnmounted(() => clearInterval(timer))
           </p>
           <template v-if="data.login">
             <button class="primary" @click="update('login')">在浏览器中登录<ArrowRight /></button>
-            <button class="demo-link" @click="copy(data.login, 'login')">
+            <button class="login-copy" @click="copy(data.login, 'login')">
               {{ copied === 'login' ? '已复制' : '复制登录链接' }}
             </button>
           </template>

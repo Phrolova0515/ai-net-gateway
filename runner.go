@@ -82,33 +82,3 @@ func capture(c *exec.Cmd) (string, error) {
 	}
 	return strings.TrimSpace(out.String()), err
 }
-
-func simulate(ctx context.Context, d Device, user, cmd string) (string, error) {
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case <-time.After(1100 * time.Millisecond):
-	}
-	if d.OS == "Windows" {
-		switch cmd {
-		case command(d.OS, "system"):
-			return "Microsoft Windows [Version 10.0.26100.1]", nil
-		case command(d.OS, "uptime"):
-			return "Days Hours Minutes\n   3     4      18", nil
-		default:
-			return "        Used         Free\n 96636764160 171798691840", nil
-		}
-	}
-	switch cmd {
-	case command(d.OS, "system"):
-		arch := "aarch64"
-		if d.ID == "gpu-server" {
-			arch = "x86_64"
-		}
-		return fmt.Sprintf("Linux 6.1.0 %s", arch), nil
-	case command(d.OS, "uptime"):
-		return "up 3 days, 04:18, 1 user, load average: 0.12, 0.09, 0.07", nil
-	default:
-		return "Filesystem Size Used Avail Use% Mount\n/dev/root   58G  12G   46G  21% /", nil
-	}
-}

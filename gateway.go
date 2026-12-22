@@ -35,7 +35,6 @@ type job struct {
 type gateway struct {
 	discover       discover
 	execute        execute
-	demo           bool
 	refreshMu      sync.Mutex
 	mu             sync.Mutex
 	devices        []Device
@@ -50,18 +49,11 @@ type gateway struct {
 	warning        string
 }
 
-func newGateway(demo bool) *gateway {
+func newGateway() *gateway {
 	g := &gateway{
-		demo: demo, discover: tailscale, execute: ssh,
+		discover: tailscale, execute: ssh,
 		grants: map[string]access{}, running: map[string]context.CancelFunc{},
 		probe: networkProbe(&local.Client{}), samples: map[Device]*quality{},
-	}
-	if demo {
-		g.discover = demoDevices
-		g.execute = simulate
-		for _, id := range []string{"rk3588", "workstation", "gpu-server"} {
-			g.grants[id] = access{User: "dev"}
-		}
 	}
 	return g
 }
@@ -135,11 +127,10 @@ func (g *gateway) snapshot(agent bool) any {
 		}
 	}
 	return struct {
-		Demo    bool    `json:"demo"`
 		Devices []entry `json:"devices"`
 		Jobs    []job   `json:"jobs"`
 		Warning string  `json:"warning"`
-	}{g.demo, devices, jobs, g.warning}
+	}{devices, jobs, g.warning}
 }
 
 func (g *gateway) mode(id, action, user string) error {

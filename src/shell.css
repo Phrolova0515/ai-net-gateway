@@ -111,14 +111,14 @@
     0 14px 36px rgba(40, 205, 65, 0.12),
     0 2px 6px rgba(0, 0, 0, 0.04);
 }
-.demo-link {
+.login-copy {
   margin: 24px auto 0;
   color: var(--dim);
   padding: 8px 14px;
   border-radius: 999px;
   font-size: 13.5px;
 }
-.demo-link:hover:not(:disabled) {
+.login-copy:hover:not(:disabled) {
   background: var(--hover-strong);
   color: var(--ink);
 }
@@ -691,7 +691,7 @@ dialog.consoleWindow {
     padding: 0 11px;
     margin-left: 0;
   }
-  .demo-link {
+  .login-copy {
     margin-top: 16px;
   }
   .update-actions {

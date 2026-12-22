@@ -102,7 +102,7 @@ func TestTwoNodes(t *testing.T) {
 	if _, err := deviceApp.setup(ctx, edit{Action: "check-ssh"}); err == nil {
 		t.Fatal("SSH check allowed when disabled")
 	}
-	g := newGateway(false)
+	g := newGateway()
 	g.discover = manager.discover
 	g.execute = manager.execute
 	if err := g.refresh(ctx); err != nil || len(g.devices) != 1 {
@@ -169,7 +169,13 @@ func TestLocalUI(t *testing.T) {
 		t.Fatal("window not notified")
 	}
 	send("/setup", "wake", `{"action":"choose","role":"demo"}`, 401)
-	send("/setup", "private", `{"action":"choose","role":"demo"}`, 200)
+	send("/setup", "private", `{"action":"choose","role":"demo"}`, 409)
+	send("/setup", "private", `{"action":"choose","role":"external"}`, 200)
+	if a.gateway == nil {
+		t.Fatal("manager console not started")
+	}
+	a.gateway.discover = fixtureDevices
+	a.gateway.probe = nil
 	send("/api", "private", `{"action":"refresh"}`, 200)
 	send("/setup", "private", `{"action":"choose","role":"device","name":"test","control":"http://invalid"}`, 409)
 	send("/setup", "private", `{"action":"choose","role":""}`, 200)
@@ -244,7 +250,7 @@ func TestModeChangeWaitsForPairing(t *testing.T) {
 		t.Fatal("manager did not receive pairing request")
 	}
 	switched := make(chan error, 1)
-	go func() { switched <- a.selectMode(profile{Role: "demo"}) }()
+	go func() { switched <- a.selectMode(profile{}) }()
 	select {
 	case err := <-switched:
 		close(reply)

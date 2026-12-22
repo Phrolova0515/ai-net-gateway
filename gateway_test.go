@@ -29,7 +29,7 @@ func TestSSHConfig(t *testing.T) {
 }
 
 func TestCanceledRefresh(t *testing.T) {
-	g := newGateway(true)
+	g := fixtureGateway()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if !errors.Is(g.refresh(ctx), context.Canceled) || g.grants["rk3588"].User == "" {
@@ -39,7 +39,7 @@ func TestCanceledRefresh(t *testing.T) {
 
 func TestLiveWithoutClient(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	g := newGateway(false)
+	g := newGateway()
 	h := handler(g, host, "local-only", "", http.NotFoundHandler())
 	for key, expected := range map[string]int{"demo": 401, "demo-agent": 401, "local-only": 200} {
 		r := httptest.NewRequest("POST", "http://"+host+"/api", strings.NewReader(`{"action":"refresh"}`))
@@ -78,7 +78,7 @@ func TestDiscovery(t *testing.T) {
 }
 
 func TestGatewayAuthorization(t *testing.T) {
-	g := newGateway(true)
+	g := fixtureGateway()
 	h := handler(g, host, "admin", "reader", http.NotFoundHandler())
 	post := func(key, origin, body string, want int) string {
 		t.Helper()
@@ -118,17 +118,31 @@ func TestGatewayAuthorization(t *testing.T) {
 	if s := post("reader", "", refresh, 200); strings.Contains(s, "sample output") {
 		t.Fatal("history leaked")
 	}
-	if s := post("admin", "", refresh, 200); !strings.Contains(s, "sample output") {
+	post("admin", "", refresh, 200)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		g.mu.Lock()
+		done := g.cancelProbes == nil
+		g.mu.Unlock()
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("console probes did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if s := post("admin", "", `{"action":"state"}`, 200); !strings.Contains(s, "sample output") {
 		t.Fatal("no result")
 	} else if strings.Count(s, `"rttMs"`) != 4 || !strings.Contains(s, `"route":"derp"`) {
-		t.Fatal("missing demo network measurements", s)
+		t.Fatal("missing fixture network measurements", s)
 	}
 	post("admin", "", `{"action":"revoke","device":"jetson"}`, 200)
 	post("reader", "", run, 409)
 }
 
 func TestParallelTakeover(t *testing.T) {
-	g := newGateway(true)
+	g := fixtureGateway()
 	started := make(chan string, 3)
 	finish := make(chan struct{})
 	g.execute = func(ctx context.Context, d Device, _, _ string) (string, error) {
@@ -182,12 +196,12 @@ func TestParallelTakeover(t *testing.T) {
 }
 
 func TestDiscoveryFailureDiscardsAccess(t *testing.T) {
-	g := newGateway(true)
+	g := fixtureGateway()
 	g.discover = func(context.Context) ([]Device, error) { return nil, errors.New("offline") }
 	if g.refresh(t.Context()) == nil {
 		t.Fatal("unexpected success")
 	}
-	g.discover = demoDevices
+	g.discover = fixtureDevices
 	if _, err := g.run(t.Context(), "rk3588", "disk", "Agent"); err == nil {
 		t.Fatal("stale grant accepted")
 	}
@@ -199,4 +213,41 @@ func TestOutputLimit(t *testing.T) {
 	if err != nil || !out.truncated || out.Len() != 16384 || n != 17000 {
 		t.Fatal(out.Len(), n, err)
 	}
+}
+
+func fixtureGateway() *gateway {
+	g := newGateway()
+	g.discover = fixtureDevices
+	g.probe = func(_ context.Context, d Device) quality { return fixtureQuality(d) }
+	g.execute = func(context.Context, Device, string, string) (string, error) {
+		return "", errors.New("unexpected fixture command")
+	}
+	for _, id := range []string{"rk3588", "workstation", "gpu-server"} {
+		g.grants[id] = access{User: "dev"}
+	}
+	return g
+}
+
+func fixtureDevices(context.Context) ([]Device, error) {
+	return []Device{
+		{"rk3588", "RK3588", "Linux", "100.64.0.11", true},
+		{"jetson", "Jetson", "Linux", "100.64.0.12", true},
+		{"workstation", "Workstation", "Windows", "100.64.0.21", true},
+		{"gpu-server", "GPU-Server", "Linux", "100.64.0.22", true},
+		{"raspberry-pi", "Raspberry Pi", "Linux", "100.64.0.31", false},
+	}, nil
+}
+
+func fixtureQuality(d Device) quality {
+	switch d.ID {
+	case "rk3588":
+		return measured("direct", 12)
+	case "jetson":
+		return measured("direct", 23)
+	case "workstation":
+		return measured("derp", 86)
+	case "gpu-server":
+		return measured("peer-relay", 41)
+	}
+	return quality{Route: "unavailable", Measured: time.Now()}
 }

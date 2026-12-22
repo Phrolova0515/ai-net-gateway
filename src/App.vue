@@ -48,7 +48,7 @@ watch(
   () => props.paired,
   () => sync('refresh'),
 )
-const state = ref<State>({ devices: [], jobs: [], demo: true, warning: '' })
+const state = ref<State>({ devices: [], jobs: [], warning: '' })
 const filter = ref('all')
 const query = ref('')
 const selected = ref('')
@@ -132,7 +132,7 @@ function sampleTitle(d: Device) {
   const q = d.quality
   if (!q) return
   const time = new Date(q.measuredAt).toLocaleTimeString('zh-CN', { hour12: false })
-  return [state.value.demo ? '模拟数据' : '最近探测', time, q.region?.toUpperCase()]
+  return ['最近探测', time, q.region?.toUpperCase()]
     .filter(Boolean)
     .join(' · ')
 }
@@ -233,8 +233,8 @@ onUnmounted(() => {
         </button>
       </nav>
       <div class="tools">
-        <span v-if="ready" class="environment" :class="{ live: !state.demo }"
-          ><Radio />{{ state.demo ? '演示模式' : embedded ? '管理端' : '外部组网' }}</span
+        <span v-if="ready" class="environment live"
+          ><Radio />{{ embedded ? '管理端' : '外部组网' }}</span
         >
         <slot /><button class="help-button" @click="help?.showModal()"><CircleHelp />接入说明</button>
       </div>
@@ -361,7 +361,7 @@ onUnmounted(() => {
               required
               maxlength="63"
               pattern="[a-zA-Z_][a-zA-Z0-9_.\-]{0,62}"
-              :placeholder="state.demo ? '例如 dev' : '远端已有的账户名'"
+              placeholder="远端已有的账户名"
           /></label>
           <button class="primary" :disabled="changing || (!embedded && !username)">
             <ShieldCheck />授权只读检查
@@ -371,11 +371,9 @@ onUnmounted(() => {
           <h3><Hand />已由你接管</h3>
           <p>
             网关已暂停向这台设备派发任务。{{
-              state.demo
-                ? '演示设备不提供真实 SSH 登录。'
-                : embedded
-                  ? '请确认设备端已允许 SSH 终端，且本机 SSH 服务已启动。'
-                  : '请在本机终端中执行下方命令，退出 SSH 后再交还控制。'
+              embedded
+                ? '请确认设备端已允许 SSH 终端，且本机 SSH 服务已启动。'
+                : '请在本机终端中执行下方命令，退出 SSH 后再交还控制。'
             }}
           </p>
           <button class="outline" v-if="embedded" :disabled="busy" @click="terminalDevice = device">
@@ -388,7 +386,7 @@ onUnmounted(() => {
             @retry="session++"
             @close="closeTerminal"
           />
-          <div v-if="!state.demo && !embedded" class="output-box">
+          <div v-if="!embedded" class="output-box">
             <pre>{{ login }}</pre>
             <button @click="copy('login', login)">
               {{ copied === 'login' ? '已复制' : '复制 SSH 命令' }}
@@ -421,7 +419,7 @@ onUnmounted(() => {
           <div class="output-box" aria-live="polite">
             <div class="term-bar">
               <span class="mac-dots" aria-hidden="true"><i /><i /><i /></span>
-              <Terminal />{{ state.demo ? '模拟输出' : embedded ? '设备输出' : 'SSH 输出' }}
+              <Terminal />{{ embedded ? '设备输出' : 'SSH 输出' }}
               <button v-if="latest?.output" aria-label="复制输出" @click="copy('result', latest.output)">
                 <Check v-if="copied === 'result'" /><Copy v-else />
               </button>
@@ -451,11 +449,6 @@ onUnmounted(() => {
       <h2>接入说明</h2>
       <button aria-label="关闭" @click="help?.close()"><X /></button>
     </div>
-    <h3>演示模式</h3>
-    <p>
-      设备、账号和输出均为模拟数据。可在本机终端运行 <code>ainet devices</code>，再用
-      <code>ainet check rk3588 system</code> 模拟 Agent 调用。
-    </p>
     <h3>配对设备</h3>
     <p>
       在管理端生成配对码，在设备端输入。配对后在管理端选择设备，授权本次只读检查。设备端允许 SSH
