@@ -1,10 +1,11 @@
 package main
 
 import (
-	"github.com/gofrs/flock"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+
+	"github.com/gofrs/flock"
 )
 
 func TestSecondLaunch(t *testing.T) {
@@ -20,10 +21,10 @@ func TestSecondLaunch(t *testing.T) {
 	server.Start()
 	defer server.Close()
 	path := filepath.Join(dir, "instance.json")
-	if err := saveJSON(path, instance{a.addr, a.wakeKey}); err != nil {
+	if err := saveJSON(path, instance{Addr: a.addr, Wake: a.wakeKey}); err != nil {
 		t.Fatal(err)
 	}
-	if err := launch(dir, path, profile{}, false, false); err != nil {
+	if err := launch(dir, path, profile{}, launchOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	select {

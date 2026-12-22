@@ -31,7 +31,16 @@ const host = "127.0.0.1:7810"
 
 func init() { runtime.LockOSThread() }
 
-type instance struct{ Addr, Wake string }
+type instance struct {
+	Addr, Wake string
+	// Only systemd instances expose a menu session, in the 0600 instance file.
+	Owner string `json:",omitempty"`
+	PID   int    `json:",omitempty"`
+}
+
+type launchOptions struct {
+	headless, agents, service bool
+}
 
 func (s instance) valid() bool {
 	ip, port, err := net.SplitHostPort(s.Addr)
@@ -69,7 +78,11 @@ func main() {
 	if len(os.Args) > 1 {
 		attachConsole()
 	}
-	headless := flag.Bool("headless", runtime.GOOS == "linux", "在后台运行本地服务")
+	headless := flag.Bool("headless", runtime.GOOS == "linux", "在前台运行无窗口控制台")
+	var service bool
+	if runtime.GOOS == "linux" {
+		flag.BoolVar(&service, "service", false, "由 systemd 使用已保存的配置启动")
+	}
 	role := flag.String("mode", "", "manager / device")
 	name := flag.String("name", defaultName(), "组网名称")
 	control := flag.String("control", "", "Headscale HTTPS 地址")
@@ -92,6 +105,15 @@ func main() {
 		dir = filepath.Join(base, "AI Net")
 	}
 	path := filepath.Join(dir, "instance.json")
+	if service && (flag.NFlag() != 1 || flag.NArg() != 0) {
+		log.Fatal("服务模式只使用已保存的配置")
+	}
+	if len(os.Args) == 1 && interactiveLinux() {
+		if err := linuxMenu(dir); err != nil && !errors.Is(err, io.EOF) {
+			log.Fatal(err)
+		}
+		return
+	}
 	if flag.NArg() > 0 {
 		var current instance
 		if loadJSON(path, &current) != nil || !current.valid() {
@@ -107,7 +129,7 @@ func main() {
 	if *live {
 		p = profile{Role: "external"}
 	}
-	if err := launch(dir, path, p, *headless, *agents); err != nil {
+	if err := launch(dir, path, p, launchOptions{headless: *headless, agents: *agents, service: service}); err != nil {
 		if *headless {
 			log.Fatal(err)
 		}
@@ -122,7 +144,7 @@ func listenUI() (net.Listener, error) {
 	}
 	return ln, nil
 }
-func launch(dir, path string, p profile, headless, agents bool) error {
+func launch(dir, path string, p profile, opts launchOptions) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -132,6 +154,9 @@ func launch(dir, path string, p profile, headless, agents bool) error {
 		return err
 	}
 	if !ok {
+		if opts.service {
+			return errors.New("已有前台实例，请先退出该实例")
+		}
 		return focus(path)
 	}
 	defer lock.Unlock()
@@ -142,7 +167,7 @@ func launch(dir, path string, p profile, headless, agents bool) error {
 	defer ln.Close()
 	ui, _ := fs.Sub(assets, "dist")
 	a := &application{dir: dir, addr: ln.Addr().String(), owner: rand.Text(), wakeKey: rand.Text(), files: http.FileServer(http.FS(ui)), wake: make(chan struct{}, 1), quit: make(chan struct{}, 1)}
-	if agents {
+	if opts.agents {
 		a.agent = rand.Text()
 		fmt.Println("AINET_AGENT_TOKEN =", a.agent)
 	}
@@ -152,13 +177,31 @@ func launch(dir, path string, p profile, headless, agents bool) error {
 			p = profile{}
 		}
 	}
+	if opts.service {
+		if err := validateProfile(p); err != nil {
+			return fmt.Errorf("请在菜单中重新配置服务：%w", err)
+		}
+	}
 	if p.Role != "" {
 		if err := a.selectMode(p); err != nil {
+			if opts.service {
+				return err
+			}
 			a.notice = err.Error()
 		}
 	}
 	server := http.Server{Handler: a, ReadTimeout: 10 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second}
-	if err := saveJSON(path, instance{a.addr, a.wakeKey}); err != nil {
+	defer func() {
+		server.Close()
+		a.mu.Lock()
+		a.stop()
+		a.mu.Unlock()
+	}()
+	current := instance{Addr: a.addr, Wake: a.wakeKey}
+	if opts.service {
+		current.Owner, current.PID = a.owner, os.Getpid()
+	}
+	if err := saveJSON(path, current); err != nil {
 		return err
 	}
 	defer os.Remove(path)
@@ -170,16 +213,15 @@ func launch(dir, path string, p profile, headless, agents bool) error {
 			}
 		}
 	}
-	go server.Serve(ln)
-	defer func() {
-		server.Close()
-		a.mu.Lock()
-		a.stop()
-		a.mu.Unlock()
-	}()
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(ln) }()
 	address := "http://" + a.addr + "/#" + a.owner
-	if headless {
-		fmt.Println("AI Net · 私人管理链接", address)
+	if opts.headless {
+		if opts.service {
+			fmt.Println("AI Net", appVersion, "服务已启动", p.Role, p.Name)
+		} else {
+			fmt.Println("AI Net · 私人管理链接", address)
+		}
 		if a.onReady != nil {
 			a.onReady()
 		}
@@ -188,11 +230,13 @@ func launch(dir, path string, p profile, headless, agents bool) error {
 		if initialNotice != "" {
 			fmt.Println(initialNotice)
 		}
-		if initialNode != nil {
+		if initialNode != nil && !opts.service {
 			go a.deviceSetup(ctx, initialNode)
 		}
 		for {
 			select {
+			case err := <-served:
+				return err
 			case <-ctx.Done():
 				return nil
 			case <-a.quit:

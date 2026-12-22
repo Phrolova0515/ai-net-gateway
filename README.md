@@ -10,7 +10,7 @@
 
 <br />
 
-<img src="docs/console-light.png" alt="AI Net 管理端控制台" width="960" />
+<img src="docs/console-light.png" alt="AI Net 管理端控制台（示例设备）" width="960" />
 
 </div>
 
@@ -30,16 +30,27 @@
 
 ## 下载与启动
 
-前往 [GitHub Releases](https://github.com/Phrolova0515/ai-net-gateway/releases/latest) 下载对应系统的程序。**同一平台只需一个文件**，首次打开选择角色，随时可在右上角「切换模式」。
+前往 [GitHub Releases](https://github.com/Phrolova0515/ai-net-gateway/releases/latest) 下载对应平台的程序。Linux 交互菜单和常驻服务从 v0.1.2 候选版开始提供，v0.1.1 仍需前台运行。
 
 | 平台 | 文件 | 启动方式 |
 | --- | --- | --- |
 | **Windows x64** | `ainet.exe` | 直接双击运行（需系统 WebView2 运行时） |
 | **macOS (Apple Silicon)** | `AI-Net-macOS-arm64.zip` | 解压后打开 `AI Net.app` |
-| **Linux x86-64** | `ainet-linux-amd64` | `chmod +x ainet-linux-amd64 && ./ainet-linux-amd64 -mode device` |
-| **Linux ARM64**（开发板） | `ainet-linux-arm64` | `chmod +x ainet-linux-arm64 && ./ainet-linux-arm64 -mode device` |
+| **Linux x86-64** | `ainet-linux-amd64` | `chmod +x ainet-linux-amd64 && ./ainet-linux-amd64` |
+| **Linux ARM64**（开发板） | `ainet-linux-arm64` | `chmod +x ainet-linux-arm64 && ./ainet-linux-arm64` |
 
-> 桌面端关闭窗口后会常驻系统托盘 / 菜单栏后台运行；想先离线体验界面，可在首页点击 **「先用模拟设备体验」**。
+桌面端关闭窗口后仍在系统托盘或菜单栏运行。Linux 使用 SSH 或本地交互终端，无参数启动进入数字菜单。
+
+### Linux 上电自动运行
+
+1. 使用原来运行 AI Net 的普通账号登录。若旧版仍在前台运行，先按 `Ctrl+C` 停止它。不要用 `sudo` 运行整个程序，以免切换到另一个账号的身份和配对记录。
+2. 选 `1` 安装设备端，再选 `1` 使用自建 Headscale，输入与管理端相同的地址，例如 `192.0.2.1:8443`。省略协议会补上 `https://`。使用官方网络时选 `2`。
+3. 确认设备名和 SSH 开关，选 `1` 保存并启动。安装需要 systemd 用户服务和 `loginctl`，会为当前账号启用 [Linger](https://man7.org/linux/man-pages/man1/loginctl.1.html)，使服务在开机时启动并在注销后继续运行。
+4. 按提示扫码或打开登录链接，完成注册后按回车刷新。粘贴管理端配对码。选 `0` 退出菜单，关闭终端后服务继续运行。断网启动时可先退出，联网后通过 `1` 继续未完成的注册或配对。
+
+以后运行同一文件或 `~/.local/share/ai-net/ainet` 即可管理服务。`2` 修改配置，`3` 检查控制服务器证书和本机 SSH，`4` 查看日志，`5` 启动或重启，`6` 停止到下次启动，`7` 检查更新，`8` 卸载。卸载会保留配置、配对和账号级 Linger，避免影响其他用户服务。
+
+使用脚本或没有 systemd 的系统仍可前台运行，例如 `./ainet-linux-arm64 -mode device -name rm10 -control https://192.0.2.1:8443 -ssh`。这种方式不会安装服务。
 
 ---
 
@@ -49,7 +60,7 @@
 
 ### ① 选择角色与组网
 
-在控制电脑上选 **管理端**，在被控机器或开发板上选 **设备端**，按提示登录同一 Tailscale 网络。如需使用自建 Headscale，展开「使用自建 Headscale」填入同一 `https://` 地址即可（Linux 启动参数加 `-control https://你的地址`）。
+在控制电脑上选 **管理端**，在被控机器或开发板上选 **设备端**。两端加入同一网络。自建组网时，在桌面端展开「使用自建 Headscale」并填写完整的 `https://` 地址。
 
 <img src="docs/welcome.png" alt="AI Net 首次角色选择" width="880" />
 
@@ -57,14 +68,14 @@
 
 - **一次性配对**：两端在线后，管理端点 **「+ 配对设备」** 生成 10 分钟有效的配对码，在设备端粘贴即可绑定（仅需组网内 TCP `17810` 互通）。
 - **只读巡检**：在管理端选中设备点 **「授权只读检查」**，即可实时查看 P2P / DERP 路径与延迟，并并行检查系统信息、运行时间与磁盘用量。
-- **人工接管 SSH**：设备端勾选允许 SSH（Linux 加 `-ssh`，需本机已有监听 `127.0.0.1:22` 的 SSH 服务并放行组网 TCP `17811`）；管理端点 **「人工接管」→「打开 SSH 终端」**，核对主机指纹后登录。
+- **人工接管 SSH**：设备端选择允许 SSH，需本机已有监听 `127.0.0.1:22` 的 SSH 服务并放行组网 TCP `17811`。管理端点 **「人工接管」→「打开 SSH 终端」**，核对主机指纹后登录。
 - **一键更新**：点击顶栏版本号即可检查 GitHub 最新正式版，自动校验 Ed25519 签名与 SHA-256 后安全替换，重启生效。
 
 ---
 
 ## 接入 AI Agent（可选）
 
-使用 `-agents` 启动本机控制台会生成独立的只读 Agent 令牌，供本地脚本或 AI 工具调用（返回 JSON）：
+在管理端使用 `-agents` 启动前台控制台会生成独立的只读 Agent 令牌，供本地脚本或 AI 工具调用（返回 JSON）。同一账号已有实例运行时先退出该实例，Linux 菜单中可按 `6` 停止后台服务。
 
 ```bash
 # 无窗口运行控制台并生成 Agent 令牌

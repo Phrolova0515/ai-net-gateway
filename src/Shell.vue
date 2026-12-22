@@ -336,13 +336,13 @@ onUnmounted(() => clearInterval(timer))
           <button class="panel choice" @click="select('manager')">
             <span class="hero-icon"><MonitorCog /></span>
             <h2>管理端</h2>
-            <p>在这里管理其他设备、分派检查任务，或打开 SSH 终端。</p>
+            <p>管理设备、运行检查或打开 SSH 终端。</p>
             <span class="cta">管理其他设备<ArrowRight /></span>
           </button>
           <button class="panel choice secondary" @click="select('device')">
             <span class="hero-icon"><Server /></span>
             <h2>设备端</h2>
-            <p>把这台电脑或开发板接入管理端，配对后可在后台运行。</p>
+            <p>让管理端连接这台电脑或开发板。</p>
             <span class="cta">接入管理端<ArrowRight /></span>
           </button>
         </div>

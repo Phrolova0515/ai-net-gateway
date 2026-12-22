@@ -21,6 +21,7 @@ Thumbs.db
 instance.json
 profile.json
 session.lock
+menu.lock
 pairings.json
 tailscaled.state*
 tailscaled.log*
