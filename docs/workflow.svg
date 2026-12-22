@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220" role="img" aria-label="AI Net 四步上手流程：1. 选择角色 2. 完成组网 3. 一次性配对 4. 开始使用">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f7f9fc"/>
+      <stop offset="100%" stop-color="#eef2f8"/>
+    </linearGradient>
+    <linearGradient id="blueBadge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1d90ff"/>
+      <stop offset="100%" stop-color="#0062d6"/>
+    </linearGradient>
+    <linearGradient id="greenBadge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#28cd41"/>
+      <stop offset="100%" stop-color="#18863d"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-8%" y="-8%" width="116%" height="128%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+    <style>
+      .title { font: 600 15px/1.3 -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', sans-serif; fill: #1d1d1f; }
+      .desc  { font: 400 12.5px/1.5 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei', sans-serif; fill: #5c5c64; }
+      .step  { font: 700 11px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif; fill: #ffffff; }
+      .tag   { font: 500 11px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei', sans-serif; fill: #0071e3; }
+      .tagG  { font: 500 11px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei', sans-serif; fill: #18863d; }
+    </style>
+  </defs>
+
+  <!-- Soft Apple light container -->
+  <rect x="0.5" y="0.5" width="959" height="219" rx="20" fill="url(#bgGrad)" stroke="#e2e6ef"/>
+
+  <!-- Step 1 -->
+  <g transform="translate(24, 28)" filter="url(#cardShadow)">
+    <rect width="202" height="164" rx="16" fill="#ffffff" stroke="#e6eaf2"/>
+    <rect x="18" y="18" width="38" height="38" rx="11" fill="#eaf3ff"/>
+    <g transform="translate(27, 27)" fill="none" stroke="#0071e3" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="1" y="2" width="18" height="12" rx="2.5"/>
+      <path d="M7 18h6M10 14v4"/>
+    </g>
+    <rect x="150" y="24" width="34" height="22" rx="11" fill="url(#blueBadge)"/>
+    <text x="167" y="39" text-anchor="middle" class="step">01</text>
+    <text x="18" y="84" class="title">选择设备角色</text>
+    <text x="18" y="108" class="desc">控制电脑选「管理端」</text>
+    <text x="18" y="128" class="desc">被控主机选「设备端」</text>
+    <rect x="18" y="135" width="90" height="20" rx="10" fill="#eef5ff"/>
+    <text x="63" y="149" text-anchor="middle" class="tag">单文件随时切换</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <g transform="translate(232, 102)">
+    <line x1="2" y1="8" x2="22" y2="8" stroke="#98a6be" stroke-width="2" stroke-linecap="round"/>
+    <path d="M17 3 L23 8 L17 13" fill="none" stroke="#98a6be" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Step 2 -->
+  <g transform="translate(260, 28)" filter="url(#cardShadow)">
+    <rect width="202" height="164" rx="16" fill="#ffffff" stroke="#e6eaf2"/>
+    <rect x="18" y="18" width="38" height="38" rx="11" fill="#eaf3ff"/>
+    <g transform="translate(27, 27)" fill="none" stroke="#0071e3" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="10" cy="10" r="8"/>
+      <path d="M2 10h16M10 2a12 12 0 0 1 0 16M10 2a12 12 0 0 0 0 16"/>
+    </g>
+    <rect x="150" y="24" width="34" height="22" rx="11" fill="url(#blueBadge)"/>
+    <text x="167" y="39" text-anchor="middle" class="step">02</text>
+    <text x="18" y="84" class="title">内置加密组网</text>
+    <text x="18" y="108" class="desc">登录同一 Tailscale 网络</text>
+    <text x="18" y="128" class="desc">或填写自建 Headscale</text>
+    <rect x="18" y="135" width="102" height="20" rx="10" fill="#eef5ff"/>
+    <text x="69" y="149" text-anchor="middle" class="tag">无需另装客户端</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <g transform="translate(468, 102)">
+    <line x1="2" y1="8" x2="22" y2="8" stroke="#98a6be" stroke-width="2" stroke-linecap="round"/>
+    <path d="M17 3 L23 8 L17 13" fill="none" stroke="#98a6be" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Step 3 -->
+  <g transform="translate(496, 28)" filter="url(#cardShadow)">
+    <rect width="202" height="164" rx="16" fill="#ffffff" stroke="#e6eaf2"/>
+    <rect x="18" y="18" width="38" height="38" rx="11" fill="#eaf3ff"/>
+    <g transform="translate(27, 27)" fill="none" stroke="#0071e3" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8.5 11.5 L11.5 8.5"/>
+      <path d="M11 6 L13.5 3.5 a3.5 3.5 0 0 1 5 5 L16 11"/>
+      <path d="M9 14 L6.5 16.5 a3.5 3.5 0 0 1-5-5 L4 9"/>
+    </g>
+    <rect x="150" y="24" width="34" height="22" rx="11" fill="url(#blueBadge)"/>
+    <text x="167" y="39" text-anchor="middle" class="step">03</text>
+    <text x="18" y="84" class="title">一次性配对</text>
+    <text x="18" y="108" class="desc">管理端生成一次性配对码</text>
+    <text x="18" y="128" class="desc">在设备端粘贴确认绑定</text>
+    <rect x="18" y="135" width="96" height="20" rx="10" fill="#eef5ff"/>
+    <text x="66" y="149" text-anchor="middle" class="tag">10 分钟内有效</text>
+  </g>
+
+  <!-- Arrow 3 -> 4 -->
+  <g transform="translate(704, 102)">
+    <line x1="2" y1="8" x2="22" y2="8" stroke="#98a6be" stroke-width="2" stroke-linecap="round"/>
+    <path d="M17 3 L23 8 L17 13" fill="none" stroke="#98a6be" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Step 4 -->
+  <g transform="translate(732, 28)" filter="url(#cardShadow)">
+    <rect width="204" height="164" rx="16" fill="#ffffff" stroke="#d9f2e1"/>
+    <rect x="18" y="18" width="38" height="38" rx="11" fill="#e7f8ed"/>
+    <g transform="translate(27, 27)" fill="none" stroke="#18863d" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="1" y="3" width="18" height="14" rx="2.5"/>
+      <path d="M5 8.5 L8 11 L5 13.5M10.5 13.5 H14.5"/>
+    </g>
+    <rect x="152" y="24" width="34" height="22" rx="11" fill="url(#greenBadge)"/>
+    <text x="169" y="39" text-anchor="middle" class="step">04</text>
+    <text x="18" y="84" class="title">授权检查 / 接管</text>
+    <text x="18" y="108" class="desc">实时延迟探测与只读检查</text>
+    <text x="18" y="128" class="desc">或随时人工接管 SSH 终端</text>
+    <rect x="18" y="135" width="100" height="20" rx="10" fill="#e7f8ed"/>
+    <text x="68" y="149" text-anchor="middle" class="tagG">P2P 优先直连</text>
+  </g>
+</svg>
