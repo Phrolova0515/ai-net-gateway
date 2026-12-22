@@ -18,9 +18,10 @@ import (
 	"tailscale.com/types/logger"
 )
 
-func TestTwoNodes(t *testing.T) {
+func testNetwork(t *testing.T, managed bool) (context.Context, *testcontrol.Server, func(string, string) *link) {
+	t.Helper()
 	netns.SetEnabled(false)
-	defer netns.SetEnabled(true)
+	t.Cleanup(func() { netns.SetEnabled(true) })
 	t.Setenv("TS_AUTHKEY", "")
 	t.Setenv("TS_AUTH_KEY", "")
 	t.Setenv("TS_NO_LOGS_NO_SUPPORT", "true")
@@ -28,13 +29,19 @@ func TestTwoNodes(t *testing.T) {
 	control := &testcontrol.Server{AllOnline: true, DERPMap: integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1"), MagicDNSDomain: "test.invalid", Logf: logger.Discard}
 	control.HTTPTestServer = httptest.NewUnstartedServer(control)
 	control.HTTPTestServer.Start()
-	defer control.HTTPTestServer.Close()
+	t.Cleanup(control.HTTPTestServer.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	newNode := func(role, dir string) *link {
 		t.Helper()
-		p := profile{Role: role, Name: "ainet-" + role, Control: control.HTTPTestServer.URL}
-		m, err := startNetwork(dir, p)
+		p := profile{Role: role, Name: "ainet-" + role}
+		if managed {
+			p.Control = control.HTTPTestServer.URL
+		}
+		// Both policies use the local test control server for transport.
+		transport := p
+		transport.Control = control.HTTPTestServer.URL
+		m, err := startNetwork(dir, transport)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -49,6 +56,10 @@ func TestTwoNodes(t *testing.T) {
 		}
 		return node
 	}
+	return ctx, control, newNode
+}
+func TestTwoNodes(t *testing.T) {
+	ctx, _, newNode := testNetwork(t, false)
 	manager := newNode("manager", t.TempDir())
 	defer manager.close()
 	boardDir := t.TempDir()
@@ -289,7 +300,7 @@ func TestRetiredLinkCannotPersist(t *testing.T) {
 	d := Device{ID: "old", IP: "100.64.0.4"}
 	l := &link{ctx: ctx, path: filepath.Join(t.TempDir(), "pairings.json"), paired: map[string]Device{d.ID: d}}
 	cancel()
-	if l.allowed(d) || l.forget(d.ID) == nil {
+	if l.allowed(t.Context(), d) || l.forget(d.ID) == nil {
 		t.Fatal("retired link still active")
 	}
 	if _, err := os.Stat(l.path); !os.IsNotExist(err) {
@@ -335,5 +346,72 @@ func TestInviteInvalidatedAfterFailures(t *testing.T) {
 	}
 	if l.invite != "" {
 		t.Fatal("invite code should be cleared after repeated failures")
+	}
+}
+
+func TestHeadscaleManagers(t *testing.T) {
+	ctx, control, newNode := testNetwork(t, true)
+	board := newNode("device", t.TempDir())
+	defer board.close()
+	first := newNode("manager", t.TempDir())
+	defer first.close()
+	second := newNode("manager", t.TempDir())
+	defer second.close()
+	tag := func(node *link, tags ...string) {
+		t.Helper()
+		status, err := node.mesh.(*tailnet).local.Status(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer := control.Node(status.Self.PublicKey)
+		peer.Tags = tags
+		control.UpdateNode(peer)
+	}
+	wait := func(node *link, count int, auth bool) []Device {
+		t.Helper()
+		for {
+			n, peers, err := node.list(ctx)
+			if err == nil && n.Managed && n.ManagerAuthorized == auth && len(peers) == count && (count == 0 || peers[0].Online) {
+				return peers
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("discovery timeout", n, peers, err)
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
+	wait(board, 0, false)
+	wait(first, 0, false)
+	if _, err := first.issue(ctx); err == nil || board.pair(ctx, "") == nil {
+		t.Fatal("manual pairing allowed")
+	}
+	tag(first, managerTag)
+	tag(second, managerTag)
+	managers := wait(board, 2, false)
+	target := wait(first, 1, true)[0]
+	if target.IP != wait(second, 1, true)[0].IP {
+		t.Fatal("different device lists")
+	}
+	for _, manager := range []*link{first, second} {
+		if _, err := manager.call(ctx, target, peerMessage{Check: "system"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tag(first, "tag:other")
+	active := wait(board, 1, false)[0]
+	wait(first, 0, false)
+	retired := managers[0]
+	if retired.ID == active.ID {
+		retired = managers[1]
+	}
+	if board.allowed(ctx, retired) || !board.allowed(ctx, active) || first.allowed(ctx, target) {
+		t.Fatal("tag removal ignored")
+	}
+	if _, err := first.call(ctx, target, peerMessage{Check: "system"}); err == nil {
+		t.Fatal("untagged manager accepted")
+	}
+	if _, err := second.call(ctx, target, peerMessage{Check: "system"}); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -121,12 +121,13 @@ func (m *consoleMenu) run() error {
 		}
 		m.summary(st, saved)
 		fmt.Fprintln(m.out, `
-  [1] 连接详情与配对    [2] 修改配置
+  [1] 连接详情与登录    [2] 修改配置
   [3] 网络诊断          [4] 查看运行日志
   [5] 启动或重启服务    [6] 停止服务
   [7] 检查更新          [8] 卸载服务
+  [9] 本地更新或安装 ainet 命令
   [0] 退出菜单，保持服务当前状态`)
-		option, err := m.pick("请选择", "1", "012345678")
+		option, err := m.pick("请选择", "1", "0123456789")
 		if err != nil || option == "0" {
 			return err
 		}
@@ -193,7 +194,7 @@ func (m *consoleMenu) configure(saved profile, role string, install bool) error 
 		if saved.Role == "device" && saved.SSH {
 			def = "1"
 		}
-		ssh, err := m.pick("允许已配对的管理端使用本机 SSH？  [1] 允许  [2] 关闭  [0] 返回", def, "012")
+		ssh, err := m.pick("允许已授权的管理端使用本机 SSH？  [1] 允许  [2] 关闭  [0] 返回", def, "012")
 		if err != nil || ssh == "0" {
 			return err
 		}
@@ -201,11 +202,14 @@ func (m *consoleMenu) configure(saved profile, role string, install bool) error 
 	}
 	fmt.Fprintln(m.out)
 	printProfile(m.out, p)
+	if p.Control != "" && p.Role == "device" {
+		fmt.Fprintln(m.out, "注册后，Headscale 授权的管理端（"+managerTag+"）可读取系统信息、运行时间和磁盘用量。")
+	}
 	if saved.Role != "" && (p.Control != saved.Control || saved.Role != p.Role) {
-		fmt.Fprintln(m.out, "切换网络或角色需要单独注册和配对，原配置下的身份和配对记录会保留。")
+		fmt.Fprintln(m.out, "切换网络或角色需要单独注册，原有身份会保留。")
 	}
 	if install {
-		fmt.Fprintln(m.out, "安装当前用户的 systemd 服务并启用 Linger，用户未登录时也会运行。")
+		fmt.Fprintln(m.out, "安装当前用户的 systemd 服务并启用 Linger，用户未登录时也会运行。\n安装 ~/.local/bin/ainet，按需在 Bash 启动文件中添加 PATH。")
 	} else {
 		fmt.Fprintln(m.out, "保存后将重新连接，正在使用的连接可能中断。")
 	}
@@ -217,6 +221,7 @@ func (m *consoleMenu) configure(saved profile, role string, install bool) error 
 		if err = m.service.install(p, m.source); err != nil {
 			return err
 		}
+		m.setupCommand()
 		fmt.Fprintln(m.out, "已启用开机自启，正在连接后台服务…")
 	} else {
 		st, err := m.service.state()
@@ -283,6 +288,9 @@ func (m *consoleMenu) summary(st serviceState, p profile) {
 		if err == nil {
 			if d.Version != appVersion {
 				fmt.Fprintln(m.out, "服务版本   ", safeText(d.Version))
+				if m.source != m.service.exe {
+					fmt.Fprintln(m.out, "当前文件与服务版本不同。使用此文件更新服务请选 9。")
+				}
 			}
 			printNetwork(m.out, d)
 			return
@@ -332,8 +340,15 @@ func (m *consoleMenu) connect() error {
 			}
 			continue
 		}
+		if d.Managed && d.Role == "device" {
+			fmt.Fprintln(m.out, "注册完成，可以关闭终端。")
+			return nil
+		}
 		if d.Role == "manager" {
 			fmt.Fprintf(m.out, "仅在本机打开私人管理链接，请勿分享\nhttp://%s/#%s\n", c.Addr, c.Owner)
+			if d.Managed {
+				return nil
+			}
 			v, err := m.pick("[1] 生成配对码  [0] 返回", "0", "01")
 			if err != nil || v == "0" {
 				return err
@@ -401,8 +416,10 @@ func (m *consoleMenu) action(option string, st serviceState, p profile) error {
 		return m.service.ctl("stop")
 	case "7":
 		return m.update(st)
+	case "9":
+		return m.localUpdate(st)
 	case "8":
-		ok, err := m.pick("停止并卸载服务，保留配置、配对和账户 Linger  [1] 确认  [0] 返回", "0", "01")
+		ok, err := m.pick("卸载服务和快捷命令，保留配置、配对和账户 Linger  [1] 确认  [0] 返回", "0", "01")
 		if err != nil || ok == "0" {
 			return err
 		}

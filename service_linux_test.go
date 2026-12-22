@@ -246,3 +246,31 @@ func TestMenuCancelAndLogin(t *testing.T) {
 		t.Fatal("unsafe control sequence rendered")
 	}
 }
+
+func TestManagedMenuSkipsPairing(t *testing.T) {
+	s, sys, src := newServiceTest(t)
+	p := profile{Role: "device", Name: "rm10", Control: "https://192.0.2.1:8443"}
+	a := &application{owner: "private", active: p, node: &link{mesh: managedMenuMesh{}, profile: p}}
+	server := httptest.NewUnstartedServer(a)
+	a.addr = server.Listener.Addr().String()
+	server.Start()
+	defer server.Close()
+	c := instance{Addr: a.addr, Wake: "wake", Owner: a.owner, PID: sys.pid}
+	if err := saveJSON(filepath.Join(s.dir, "instance.json"), c); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	m := consoleMenu{s, bufio.NewScanner(strings.NewReader("")), &out, src}
+	if err := m.connect(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "注册完成") || strings.Contains(out.String(), "配对码") {
+		t.Fatal(out.String())
+	}
+}
+
+type managedMenuMesh struct{ mesh }
+
+func (managedMenuMesh) info(context.Context) (networkInfo, []Device, error) {
+	return networkInfo{Stage: "Running", IP: "100.64.0.3"}, nil, nil
+}

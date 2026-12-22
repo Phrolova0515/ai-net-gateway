@@ -140,7 +140,7 @@ func (a *application) selectMode(p profile) error {
 		l, err := newLink(p, m, filepath.Join(dir, "pairings.json"))
 		if err != nil {
 			m.close()
-			return fmt.Errorf("无法启动配对服务：%w", err)
+			return fmt.Errorf("无法启动组网服务：%w", err)
 		}
 		a.node = l
 		if p.Role == "manager" {

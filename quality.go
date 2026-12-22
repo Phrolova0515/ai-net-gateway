@@ -27,17 +27,17 @@ type managerSample struct {
 	result *quality
 }
 
-// Only the paired manager may be probed. A new pairing or offline transition
+// list orders online managers first. A manager change or offline transition
 // invalidates in-flight results even when the same address is reused.
 func (l *link) managerQuality(peers []Device) *quality {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(peers) != 1 || !peers[0].Online || l.probe == nil || l.ctx.Err() != nil {
+	if len(peers) == 0 || !peers[0].Online || l.probe == nil || l.ctx.Err() != nil {
 		l.managerSample = nil
 		return nil
 	}
 	d := peers[0]
-	if paired, ok := l.paired[d.ID]; !ok || paired.IP != d.IP {
+	if paired, ok := l.paired[d.ID]; l.Control == "" && (!ok || paired.IP != d.IP) {
 		return nil
 	}
 	s := l.managerSample

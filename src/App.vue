@@ -40,7 +40,7 @@ import {
 } from './api'
 
 const ShellTerminal = defineAsyncComponent(() => import('./Terminal.vue'))
-const props = defineProps<{ embedded: boolean; paired: string }>()
+const props = defineProps<{ embedded: boolean; managed: boolean; paired: string }>()
 defineEmits<{ forget: [device: Device] }>()
 const terminalDevice = ref<Device>()
 const session = ref(0)
@@ -245,7 +245,7 @@ onUnmounted(() => {
       <div class="heading-copy">
         <h1>{{ historyPage ? '任务记录' : '设备管理' }}</h1>
         <span v-if="!historyPage && ready" class="summary">
-          <b />{{ online }} / {{ state.devices.length }} 台在线
+          <b />{{ online }} / {{ state.devices.length }} {{ managed ? '个节点在线' : '台在线' }}
           <template v-if="directCount"><i />P2P 直连 {{ directCount }} 台</template>
           <template v-if="relayedCount"><i />中继 {{ relayedCount }} 台</template>
           <template v-if="state.jobs.length"><i />任务 {{ state.jobs.length }} 条</template>
@@ -334,7 +334,7 @@ onUnmounted(() => {
           </button>
           <div v-if="!list.length" class="empty">
             <Unplug />{{
-              !ready ? '等待连接网关' : state.devices.length ? '没有匹配的设备' : '暂无可用设备'
+              !ready ? '等待连接网关' : state.devices.length ? '没有匹配的设备' : managed ? '暂无可见的网络节点' : '暂无可用设备'
             }}
             <button v-if="state.devices.length" class="link" @click="resetFilter">清除筛选</button>
             <button v-else class="link" @click="help?.showModal()">查看接入说明</button>
@@ -440,7 +440,7 @@ onUnmounted(() => {
           <span><ShieldCheck />本次会话已授权</span
           ><button :disabled="changing" @click="control('revoke')">撤销授权</button>
         </div>
-        <button class="unpair" v-if="embedded" @click="$emit('forget', device)">解除配对</button>
+        <button class="unpair" v-if="embedded && !managed" @click="$emit('forget', device)">解除配对</button>
       </aside>
     </div>
   </main>
@@ -449,8 +449,11 @@ onUnmounted(() => {
       <h2>接入说明</h2>
       <button aria-label="关闭" @click="help?.close()"><X /></button>
     </div>
-    <h3>配对设备</h3>
-    <p>
+    <h3>{{ managed ? '接入设备' : '配对设备' }}</h3>
+    <p v-if="managed">
+      这里列出 Headscale 可见的非管理节点。在线仅表示组网在线，设备需运行 AI Net 设备端才能接受检查或转发 SSH。
+    </p>
+    <p v-else>
       在管理端生成配对码，在设备端输入。配对后在管理端选择设备，授权本次只读检查。设备端允许 SSH
       连接后，人工接管时可以打开终端。
     </p>

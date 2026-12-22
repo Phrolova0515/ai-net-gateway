@@ -64,7 +64,7 @@ func (l *link) forwardSSH() {
 			idCtx, idCancel := context.WithTimeout(l.ctx, 5*time.Second)
 			d, err := l.mesh.identify(idCtx, remote.RemoteAddr().String())
 			idCancel()
-			if err != nil || !l.allowed(d) {
+			if err != nil || !l.allowed(l.ctx, d) {
 				return
 			}
 			local, err := net.DialTimeout("tcp", "127.0.0.1:22", 4*time.Second)
@@ -85,7 +85,7 @@ func (l *link) forwardSSH() {
 				case <-l.ctx.Done():
 					return
 				case <-tick.C:
-					if !l.allowed(d) {
+					if !l.allowed(l.ctx, d) {
 						return
 					}
 				}
@@ -169,7 +169,7 @@ func (l *link) terminalSession(w http.ResponseWriter, r *http.Request, g *gatewa
 	g.running[id] = cancel
 	g.mu.Unlock()
 	defer func() { g.mu.Lock(); delete(g.running, id); g.mu.Unlock() }()
-	if !l.allowed(d) {
+	if !l.allowed(ctx, d) {
 		return
 	}
 	conn, err := l.mesh.dial(timeout, d, terminalPort)

@@ -86,7 +86,7 @@ func main() {
 	role := flag.String("mode", "", "manager / device")
 	name := flag.String("name", defaultName(), "组网名称")
 	control := flag.String("control", "", "Headscale HTTPS 地址")
-	terminal := flag.Bool("ssh", false, "允许已配对的管理端连接本机 SSH 服务")
+	terminal := flag.Bool("ssh", false, "允许已授权的管理端连接本机 SSH 服务")
 	live := flag.Bool("live", false, "使用外部 Tailscale 客户端")
 	agents := flag.Bool("agents", false, "生成 Agent 会话令牌")
 	showVer := flag.Bool("version", false, "显示版本信息")
@@ -276,7 +276,7 @@ func (a *application) deviceSetup(ctx context.Context, l *link) {
 		if n.Stage != "Running" {
 			continue
 		}
-		if l.Role != "device" || len(ds) > 0 {
+		if l.Role != "device" || n.Managed || len(ds) > 0 {
 			fmt.Println("网络已连接", n.IP)
 			return
 		}

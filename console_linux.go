@@ -195,6 +195,24 @@ func printNetwork(w io.Writer, d setup) {
 	if d.Message != "" {
 		fmt.Fprintln(w, safeText(d.Message))
 	}
+	if d.Managed {
+		if d.Stage != "Running" {
+			return
+		}
+		if d.Role == "manager" {
+			if !d.ManagerAuthorized {
+				fmt.Fprintln(w, "管理权限    请在 Headscale 为本机分配 "+managerTag)
+			} else {
+				fmt.Fprintf(w, "可见节点    %d 台（以组网状态为准）\n", len(d.Paired))
+			}
+			return
+		}
+		fmt.Fprintln(w, "管理权限    Headscale 统一授权，无需配对")
+		if len(d.Paired) == 0 {
+			fmt.Fprintln(w, "管理端      暂无可见的 "+managerTag+" 节点")
+			return
+		}
+	}
 	if d.Role == "manager" {
 		fmt.Fprintf(w, "已配对设备  %d 台\n", len(d.Paired))
 		return
@@ -204,11 +222,13 @@ func printNetwork(w io.Writer, d setup) {
 		return
 	}
 	peer := d.Paired[0]
-	online := "离线"
-	if peer.Online {
-		online = "在线"
+	for _, manager := range d.Paired {
+		online := "离线"
+		if manager.Online {
+			online = "在线"
+		}
+		fmt.Fprintf(w, "管理端      %s · %s\n", safeText(manager.Name), online)
 	}
-	fmt.Fprintf(w, "管理端      %s · %s\n", safeText(peer.Name), online)
 	if q := d.ManagerQuality; peer.Online && q != nil {
 		label := map[string]string{"direct": "P2P 直连", "derp": "DERP 中继", "peer-relay": "节点中继", "timeout": "探测超时", "unavailable": "无法测量", "unknown": "路径未知"}[q.Route]
 		if q.Region != "" {
@@ -217,6 +237,6 @@ func printNetwork(w io.Writer, d setup) {
 		if q.RTT != nil {
 			label += fmt.Sprintf(" · %.1f ms", *q.RTT)
 		}
-		fmt.Fprintln(w, "最近探测   ", label)
+		fmt.Fprintln(w, "最近探测   ", safeText(peer.Name), "·", label)
 	}
 }

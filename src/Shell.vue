@@ -41,6 +41,8 @@ type Setup = {
   version?: string
   confirmStartup?: boolean
   repo?: string
+  managed: boolean
+  managerAuthorized: boolean
   paired: Device[]
   managerQuality?: Device['quality']
   sshService?: 'responding' | 'unreachable' | 'unknown'
@@ -97,7 +99,9 @@ const status = computed(() => data.value?.stage === 'Running')
 const hasConsole = computed(
   () =>
     data.value?.role === 'external' ||
-    (data.value?.role === 'manager' && status.value),
+    (data.value?.role === 'manager' &&
+      status.value &&
+      (!data.value.managed || data.value.managerAuthorized)),
 )
 const roles = {
   manager: '管理端',
@@ -267,6 +271,7 @@ onUnmounted(() => clearInterval(timer))
   <App
     v-if="hasConsole && !editing"
     :embedded="data?.role === 'manager'"
+    :managed="!!data?.managed"
     :paired="data?.paired.map((d) => d.id).join(',') || ''"
     @forget="forget"
   >
@@ -282,7 +287,7 @@ onUnmounted(() => clearInterval(timer))
       <Download />{{ updateLabel }}<i v-if="updateInfo?.available" />
     </button>
     <button class="mode-settings" @click="settings"><Settings2 />切换模式</button>
-    <template #pair v-if="data?.role === 'manager'"
+    <template #pair v-if="data?.role === 'manager' && !data.managed"
       ><button class="primary add" :disabled="pending" @click="update('issue')">
         <Plus />配对设备
       </button></template
@@ -328,7 +333,7 @@ onUnmounted(() => clearInterval(timer))
         <p>
           {{
             editing
-              ? '切换后会结束当前会话，已配对的设备会保留。'
+              ? '切换后会结束当前会话，原有身份会保留。'
               : '选择这台设备的角色，以后可以随时切换。'
           }}
         </p>
@@ -355,7 +360,7 @@ onUnmounted(() => clearInterval(timer))
           >本机名称<input v-model.trim="name" required maxlength="63" placeholder="例如 mac-mini"
         /></label>
         <label v-if="role === 'device'" class="checkline"
-          ><input v-model="allowSSH" type="checkbox" />允许配对的管理端连接本机 SSH 服务</label
+          ><input v-model="allowSSH" type="checkbox" />允许已授权的管理端连接本机 SSH 服务</label
         >
         <details :open="!!control">
           <summary>使用自建 Headscale</summary>
@@ -363,13 +368,16 @@ onUnmounted(() => clearInterval(timer))
             >协调服务器地址<input v-model.trim="control" type="url" placeholder="留空使用 Tailscale"
           /></label>
         </details>
+        <p v-if="control && role === 'device'">
+          Headscale 授权的管理端可读取系统信息、运行时间和磁盘用量。
+        </p>
         <button class="primary" :disabled="pending || !name">
           {{ pending ? '正在连接…' : '连接网络' }}<ArrowRight />
         </button>
       </form>
     </main>
     <main v-else class="chooser">
-      <section v-if="status && data.paired.length" class="panel node-dashboard">
+      <section v-if="status && data.role === 'device' && (data.managed || data.paired.length)" class="panel node-dashboard">
         <div class="node-head">
           <div class="node-id">
             <span class="hero-icon"><Server /></span>
@@ -395,7 +403,7 @@ onUnmounted(() => clearInterval(timer))
           </button>
         </div>
 
-        <div class="topo-card" :class="{ active: linkSample?.rttMs != null }">
+        <div v-if="data.paired.length" class="topo-card" :class="{ active: linkSample?.rttMs != null }">
           <div class="topo-node">
             <span class="topo-glyph local"><Server /></span>
             <div>
@@ -434,6 +442,13 @@ onUnmounted(() => clearInterval(timer))
             <span>协调网络</span>
             <code class="prop-val">{{ controlLabel }}</code>
           </div>
+          <div v-if="data.managed" class="prop-row">
+            <span>授权管理端</span>
+            <span class="prop-val">{{
+              data.paired.map((d) => d.name + (stale ? '' : d.online ? '（在线）' : '（离线）')).join('、') ||
+              '暂无可见的管理端'
+            }}</span>
+          </div>
           <div class="prop-row">
             <span>SSH 交互终端</span>
             <span v-if="!data.ssh" class="pill muted-pill">未允许</span>
@@ -460,8 +475,11 @@ onUnmounted(() => clearInterval(timer))
         </div>
 
         <div class="node-foot">
-          <span class="prop-dim">端到端加密，仅响应已配对管理端</span>
-          <button class="danger-ghost" @click="forget(data.paired[0])"><Unlink />解除配对</button>
+          <span v-if="data.managed" class="prop-dim">
+            {{ stale ? '组网状态待刷新' : '已注册，无需配对。管理端需由 Headscale 分配 tag:ainet-manager。' }}
+          </span>
+          <span v-else class="prop-dim">端到端加密，仅响应已配对管理端</span>
+          <button v-if="!data.managed" class="danger-ghost" @click="forget(data.paired[0])"><Unlink />解除配对</button>
         </div>
       </section>
 
@@ -493,6 +511,11 @@ onUnmounted(() => clearInterval(timer))
             </button>
           </template>
           <button v-else class="outline" @click="update()"><RefreshCw />刷新状态</button>
+        </template>
+        <template v-else-if="data.managed">
+          <h3>等待管理端授权</h3>
+          <p>请在 Headscale 为本机分配 <code>tag:ainet-manager</code>。授权后将自动显示可见节点。</p>
+          <button class="outline" @click="update()"><RefreshCw />刷新状态</button>
         </template>
         <template v-else>
           <h3><Link2 />配对管理端</h3>

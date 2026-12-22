@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -28,11 +29,19 @@ type profile struct {
 	Control string `json:"control"`
 	SSH     bool   `json:"ssh"`
 }
+
+const managerTag = "tag:ainet-manager"
+
+var errManaged = errors.New("自建网络由 Headscale 分配管理权限，无需配对")
+
 type networkInfo struct {
-	Stage   string `json:"stage"`
-	Login   string `json:"login"`
-	IP      string `json:"ip"`
-	Message string `json:"message"`
+	Managed           bool `json:"managed"`
+	ManagerAuthorized bool `json:"managerAuthorized"`
+	managers          map[string]bool
+	Stage             string `json:"stage"`
+	Login             string `json:"login"`
+	IP                string `json:"ip"`
+	Message           string `json:"message"`
 }
 
 type mesh interface {
@@ -79,14 +88,21 @@ func (t *tailnet) info(ctx context.Context) (networkInfo, []Device, error) {
 		return networkInfo{}, nil, err
 	}
 	n := networkInfo{Stage: st.BackendState, Login: st.AuthURL, IP: pickAddr(st.TailscaleIPs)}
+	n.managers = make(map[string]bool)
+	if self := st.Self; self != nil && !self.Expired && self.Tags != nil {
+		n.ManagerAuthorized = slices.Contains(self.Tags.AsSlice(), managerTag)
+	}
 	var devices []Device
 	for _, p := range st.Peer {
-		if p == nil || p.ID == "" || p.Expired {
+		if p == nil || p.ID == "" || p.Expired || !p.InNetworkMap {
 			continue
 		}
 		ip := pickAddr(p.TailscaleIPs)
 		if ip == "" {
 			continue
+		}
+		if p.Tags != nil && slices.Contains(p.Tags.AsSlice(), managerTag) {
+			n.managers[string(p.ID)] = true
 		}
 		devices = append(devices, Device{string(p.ID), p.HostName, p.OS, ip, p.Online})
 	}
@@ -206,8 +222,10 @@ func newLink(p profile, m *tailnet, path string) (*link, error) {
 		checkSem: make(chan struct{}, maxDeviceChecks),
 		sshSem:   make(chan struct{}, maxSSHForwards),
 	}
-	if err := loadJSON(path, &l.paired); err != nil {
-		return nil, err
+	if p.Control == "" {
+		if err := loadJSON(path, &l.paired); err != nil {
+			return nil, err
+		}
 	}
 	ln, err := m.listen(peerPort)
 	if err != nil {
@@ -224,7 +242,7 @@ func newLink(p profile, m *tailnet, path string) (*link, error) {
 		}
 		go l.forwardSSH()
 	}
-	if p.Role == "device" && len(l.paired) == 1 {
+	if p.Role == "device" && (p.Control != "" || len(l.paired) == 1) {
 		go l.resumeManager(m.local)
 	}
 	go l.httpServer.Serve(ln)
@@ -232,28 +250,35 @@ func newLink(p profile, m *tailnet, path string) (*link, error) {
 }
 
 // On a quick reboot the manager can still be sending to a previous session.
-// Initiate traffic from the restarted device once the saved peer is online.
+// Initiate traffic from the restarted device once a manager is online.
 // DISCO measures the path but does not exercise the IP layer.
 func (l *link) resumeManager(client *local.Client) {
 	delay := 200 * time.Millisecond
 	for attempts := 0; attempts < 3; {
 		_, peers, err := l.list(l.ctx)
-		if err == nil {
-			if len(peers) != 1 || !l.allowed(peers[0]) {
-				return
-			}
-			if peers[0].Online {
-				ip, err := netip.ParseAddr(peers[0].IP)
-				if err != nil {
-					return
+		if err == nil && l.Control == "" && len(peers) == 0 {
+			return
+		}
+		if err == nil && len(peers) > 0 && peers[0].Online {
+			attempts++
+			complete := true
+			for _, peer := range peers {
+				if !peer.Online || !l.allowed(l.ctx, peer) {
+					continue
 				}
-				attempts++
+				ip, err := netip.ParseAddr(peer.IP)
+				if err != nil {
+					continue
+				}
 				ctx, cancel := context.WithTimeout(l.ctx, 4*time.Second)
 				reply, err := client.Ping(ctx, ip, tailcfg.PingTSMP)
 				cancel()
-				if err == nil && reply != nil && reply.Err == "" {
-					return
+				if err != nil || reply == nil || reply.Err != "" {
+					complete = false
 				}
+			}
+			if complete {
+				return
 			}
 		}
 		select {
@@ -274,7 +299,27 @@ func (l *link) close() {
 	}
 	l.mesh.close()
 }
-func (l *link) allowed(d Device) bool {
+
+// A tag must come from the live control-plane map. A local role selection,
+// an old pairing file and the peer's request body cannot grant access.
+func (l *link) allowed(ctx context.Context, d Device) bool {
+	if l.Control != "" {
+		if l.ctx != nil && l.ctx.Err() != nil {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		n, peers, err := l.mesh.info(ctx)
+		if err != nil || !l.visible(n, d) {
+			return false
+		}
+		for _, p := range peers {
+			if p.ID == d.ID && p.IP == d.IP && p.Online {
+				return true
+			}
+		}
+		return false
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	p, ok := l.paired[d.ID]
@@ -303,6 +348,9 @@ func (l *link) update(d Device, remove bool) error {
 	return nil
 }
 func (l *link) forget(id string) error {
+	if l.Control != "" {
+		return errManaged
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	d, ok := l.paired[id]
@@ -311,14 +359,46 @@ func (l *link) forget(id string) error {
 	}
 	return l.update(d, true)
 }
+func (l *link) visible(n networkInfo, d Device) bool {
+	if n.Stage != "Running" || n.IP == "" || d.ID == "" || d.IP == "" {
+		return false
+	}
+	switch l.Role {
+	case "device":
+		return n.managers[d.ID]
+	case "manager":
+		return n.ManagerAuthorized && !n.managers[d.ID]
+	}
+	return false
+}
+
 func (l *link) list(ctx context.Context) (networkInfo, []Device, error) {
 	n, peers, err := l.mesh.info(ctx)
 	if err != nil {
 		return n, nil, err
 	}
+	result := []Device{}
+	n.Managed = l.Control != ""
+	if n.Managed {
+		for _, p := range peers {
+			if l.visible(n, p) {
+				result = append(result, p)
+			}
+		}
+		sort.Slice(result, func(i, j int) bool {
+			a, b := result[i], result[j]
+			if l.Role == "device" && a.Online != b.Online {
+				return a.Online
+			}
+			if a.Name == b.Name {
+				return a.ID < b.ID
+			}
+			return a.Name < b.Name
+		})
+		return n, result, nil
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	result := []Device{}
 	for _, d := range l.paired {
 		d.Online = false
 		for _, p := range peers {
@@ -337,6 +417,9 @@ func (l *link) discover(ctx context.Context) ([]Device, error) {
 	return ds, err
 }
 func (l *link) issue(ctx context.Context) (string, error) {
+	if l.Control != "" {
+		return "", errManaged
+	}
 	n, _, err := l.mesh.info(ctx)
 	if err != nil || l.Role != "manager" || n.IP == "" || n.Stage != "Running" {
 		return "", errors.New("请先连接管理端网络")
@@ -370,6 +453,10 @@ func (l *link) peerRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if l.Role == "manager" {
+		if l.Control != "" {
+			http.Error(w, errManaged.Error(), 403)
+			return
+		}
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		if !equalSecret(msg.Code, l.invite) || !time.Now().Before(l.expires) {
@@ -393,7 +480,7 @@ func (l *link) peerRequest(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(peerResult{})
 		return
 	}
-	if !l.allowed(d) || msg.Check == "" {
+	if msg.Check == "" || !l.allowed(r.Context(), d) {
 		http.Error(w, "设备未授权", 403)
 		return
 	}
@@ -431,7 +518,7 @@ func (l *link) call(ctx context.Context, d Device, msg peerMessage) (string, err
 		return "", errors.New("设备正忙，请稍后重试")
 	}
 	if resp.StatusCode != 200 {
-		return "", errors.New("对端拒绝请求，请检查配对码、配对状态和权限")
+		return "", errors.New("对端拒绝请求，请检查网络授权或配对状态")
 	}
 	var result peerResult
 	if err = json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&result); err != nil {
@@ -444,6 +531,9 @@ func (l *link) call(ctx context.Context, d Device, msg peerMessage) (string, err
 }
 
 func (l *link) pair(ctx context.Context, code string) error {
+	if l.Control != "" {
+		return errManaged
+	}
 	if l.Role != "device" {
 		return errors.New("请在设备端输入配对码")
 	}
@@ -496,12 +586,12 @@ func (l *link) pair(ctx context.Context, code string) error {
 }
 
 func (l *link) execute(ctx context.Context, d Device, user, cmd string) (string, error) {
-	if l.allowed(d) {
+	if l.allowed(ctx, d) {
 		for _, key := range []string{"system", "disk", "uptime"} {
 			if cmd != "" && cmd == command(d.OS, key) {
 				return l.call(ctx, d, peerMessage{Check: key})
 			}
 		}
 	}
-	return "", errors.New("设备未配对或检查项不受支持")
+	return "", errors.New("设备未授权或检查项不受支持")
 }

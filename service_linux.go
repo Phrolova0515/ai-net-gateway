@@ -62,8 +62,8 @@ func runSystem(name string, args ...string) (string, error) {
 }
 
 type userService struct {
-	dir, unit, exe string
-	run            systemCommand
+	home, dir, unit, exe string
+	run                  systemCommand
 }
 
 func servicePaths(home, config, dir string, run systemCommand) (userService, error) {
@@ -71,7 +71,7 @@ func servicePaths(home, config, dir string, run systemCommand) (userService, err
 		return userService{}, errors.New("后台服务需要绝对路径，请检查 HOME、XDG_CONFIG_HOME 和 AINET_HOME")
 	}
 	return userService{
-		dir: dir, unit: filepath.Join(config, "systemd/user", serviceName),
+		home: home, dir: dir, unit: filepath.Join(config, "systemd/user", serviceName),
 		exe: filepath.Join(home, ".local/share/ai-net/ainet"), run: run,
 	}, nil
 }
@@ -286,7 +286,7 @@ func (s userService) uninstall() error {
 	if err = os.Remove(s.exe); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	return s.reload()
+	return errors.Join(s.reload(), s.removeCommand())
 }
 
 func (s userService) logs() (string, error) {
