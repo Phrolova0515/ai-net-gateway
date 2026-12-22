@@ -5,6 +5,8 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -79,7 +81,7 @@ func copyFile(dst, src string, mode os.FileMode) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}
@@ -88,6 +90,71 @@ func copyFile(dst, src string, mode os.FileMode) error {
 		err = closeErr
 	}
 	return err
+}
+
+func validateOutAppPath(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", errors.New("empty -out-app path")
+	}
+	dst := filepath.Clean(raw)
+	base := filepath.Base(dst)
+	if dst == "." || dst == ".." || dst == string(filepath.Separator) || filepath.Ext(base) != ".app" || base == ".app" {
+		return "", fmt.Errorf("invalid -out-app path %q: must be a named .app bundle path", raw)
+	}
+	if st, err := os.Lstat(dst); err == nil {
+		if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing to replace non-directory or symlink %q", dst)
+		}
+		plist, err := os.ReadFile(filepath.Join(dst, "Contents", "Info.plist"))
+		if err != nil || !bytes.Contains(plist, []byte("<string>local.ainet.desktop</string>")) {
+			return "", fmt.Errorf("refusing to overwrite existing directory %q without AI Net Info.plist", dst)
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	return dst, nil
+}
+
+func buildAppBundle(dst, inBin, ver string) error {
+	parent := filepath.Dir(dst)
+	if err := os.MkdirAll(parent, 0755); err != nil {
+		return err
+	}
+	tmpDir, err := os.MkdirTemp(parent, ".package-mac-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	staged := filepath.Join(tmpDir, filepath.Base(dst))
+	plistPath := filepath.Join(staged, "Contents", "Info.plist")
+	if err := os.MkdirAll(filepath.Dir(plistPath), 0755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(plistPath, []byte(fmt.Sprintf(info, ver)), 0644); err != nil {
+		return err
+	}
+	if err := copyFile(filepath.Join(staged, "Contents", "MacOS", "ainet"), inBin, 0755); err != nil {
+		return err
+	}
+	if err := copyFile(filepath.Join(staged, "Contents", "Resources", "AppIcon.icns"), "assets/AppIcon.icns", 0644); err != nil {
+		return err
+	}
+
+	backup := ""
+	if _, err := os.Lstat(dst); err == nil {
+		backup = filepath.Join(tmpDir, "previous.app")
+		if err := os.Rename(dst, backup); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(staged, dst); err != nil {
+		if backup != "" {
+			_ = os.Rename(backup, dst)
+		}
+		return err
+	}
+	return nil
 }
 
 func main() {
@@ -101,12 +168,9 @@ func main() {
 	}
 	ver := strings.TrimPrefix(*version, "v")
 	if *outApp != "" {
-		must(os.RemoveAll(*outApp))
-		plistPath := filepath.Join(*outApp, "Contents", "Info.plist")
-		must(os.MkdirAll(filepath.Dir(plistPath), 0755))
-		must(os.WriteFile(plistPath, []byte(fmt.Sprintf(info, ver)), 0644))
-		must(copyFile(filepath.Join(*outApp, "Contents", "MacOS", "ainet"), *inBin, 0755))
-		must(copyFile(filepath.Join(*outApp, "Contents", "Resources", "AppIcon.icns"), "assets/AppIcon.icns", 0644))
+		dst, err := validateOutAppPath(*outApp)
+		must(err)
+		must(buildAppBundle(dst, *inBin, ver))
 		return
 	}
 	icns, err := os.Open("assets/AppIcon.icns")

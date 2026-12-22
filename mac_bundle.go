@@ -23,6 +23,8 @@ const (
 	macBundleID         = "local.ainet.desktop"
 	maxMacSigBytes      = 2 << 20
 	maxMacSigFiles      = 16
+	maxMacMetaEntries   = 64
+	maxMacMetaBytes     = 64 << 10
 )
 
 var safeMacSigName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -130,8 +132,21 @@ func parsePlistStrings(data []byte) (map[string]string, error) {
 	return out, nil
 }
 
+func hasUnsafeZipPath(name string) bool {
+	if strings.Contains(name, `\`) || strings.HasPrefix(name, "/") {
+		return true
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 // Accept the core app files plus Apple code signing / notarization resources
-// (Contents/_CodeSignature/*, Contents/CodeResources) and standard ditto directory entries.
+// (Contents/_CodeSignature/*, Contents/CodeResources), standard ditto directory
+// entries, and safely ignore bounded __MACOSX/ AppleDouble metadata entries.
 func unpackMacBundle(archive, stage, version string) error {
 	r, err := zip.OpenReader(archive)
 	if err != nil {
@@ -141,18 +156,23 @@ func unpackMacBundle(archive, stage, version string) error {
 	required := map[string]bool{macExecutable: true, macPlist: true, macIcon: true}
 	seen := make(map[string]bool)
 	sigFiles := 0
+	metaEntries := 0
 	for _, entry := range r.File {
-		if strings.Contains(entry.Name, `\`) {
+		if hasUnsafeZipPath(entry.Name) || entry.Mode()&os.ModeSymlink != 0 {
 			return errors.New("Mac 应用包内容异常")
+		}
+		if entry.Name == "__MACOSX" || entry.Name == "__MACOSX/" || strings.HasPrefix(entry.Name, "__MACOSX/") {
+			metaEntries++
+			if metaEntries > maxMacMetaEntries || entry.UncompressedSize64 > maxMacMetaBytes {
+				return errors.New("Mac 应用包内容异常")
+			}
+			continue
 		}
 		rel, ok := strings.CutPrefix(entry.Name, "AI Net.app/")
 		if !ok {
 			if entry.Name == "AI Net.app" && entry.FileInfo().IsDir() {
 				continue
 			}
-			return errors.New("Mac 应用包内容异常")
-		}
-		if entry.Mode()&os.ModeSymlink != 0 {
 			return errors.New("Mac 应用包内容异常")
 		}
 		if entry.FileInfo().IsDir() {

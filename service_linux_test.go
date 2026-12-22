@@ -37,6 +37,8 @@ func (u *userManager) run(name string, args ...string) (string, error) {
 		return "no", nil
 	case strings.HasPrefix(line, "systemctl --user show "):
 		return fmt.Sprintf("ActiveState=active\nUnitFileState=enabled\nMainPID=%d", u.pid), nil
+	case len(args) == 1 && args[0] == "-version":
+		return fmt.Sprintf("AI Net %s (test)", appVersion), nil
 	}
 	return "", nil
 }

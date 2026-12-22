@@ -92,7 +92,7 @@ func (g *gateway) refresh(ctx context.Context) error {
 		}
 	}
 	for id := range g.running {
-		if _, ok := g.find(id); !ok {
+		if d, ok := g.find(id); !ok || !d.Online {
 			g.stop(id)
 		}
 	}

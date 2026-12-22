@@ -458,3 +458,44 @@ func TestDisconnectStopsRunningTaskAndRejectsIdentityReuse(t *testing.T) {
 		t.Fatal("expected ungranted new device with reused name/IP to be rejected")
 	}
 }
+
+func TestOfflineDeviceStopsRunningTask(t *testing.T) {
+	g := fixtureGateway()
+	started := make(chan struct{}, 1)
+	g.execute = func(ctx context.Context, _ Device, _, _ string) (string, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	done := make(chan job, 1)
+	go func() {
+		j, err := g.run(t.Context(), "rk3588", "system", "Agent")
+		if err != nil {
+			t.Error(err)
+		}
+		done <- j
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("task did not start")
+	}
+	// Device stays in Headscale peer list, but transitions to online=false.
+	g.discover = func(context.Context) ([]Device, error) {
+		return []Device{
+			{"rk3588", "RK3588", "Linux", "100.64.0.11", false},
+			{"jetson", "Jetson", "Linux", "100.64.0.12", true},
+		}, nil
+	}
+	if err := g.refresh(t.Context()); err != nil {
+		t.Fatalf("unexpected refresh error: %v", err)
+	}
+	select {
+	case j := <-done:
+		if j.Status != "stopped" {
+			t.Fatalf("expected stopped status when device goes offline, got %+v", j)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("running task was not stopped when device went offline")
+	}
+}

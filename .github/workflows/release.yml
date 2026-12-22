@@ -170,7 +170,7 @@ jobs:
             codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "bin/AI Net.app"
             codesign --verify --deep --strict --verbose=2 "bin/AI Net.app"
 
-            ditto -c -k --sequesterRsrc --keepParent "bin/AI Net.app" "${RUNNER_TEMP}/notarize.zip"
+            ditto -c -k --norsrc --keepParent "bin/AI Net.app" "${RUNNER_TEMP}/notarize.zip"
             xcrun notarytool submit "${RUNNER_TEMP}/notarize.zip" \
               --key "$NOTARY_KEY" \
               --key-id "$APPLE_NOTARY_KEY_ID" \
@@ -182,7 +182,7 @@ jobs:
             codesign --verify --deep --strict --verbose=2 "bin/AI Net.app"
             spctl --assess --type execute --verbose=4 "bin/AI Net.app"
 
-            ditto -c -k --sequesterRsrc --keepParent "bin/AI Net.app" "bin/AI-Net-macOS-arm64.zip"
+            ditto -c -k --norsrc --keepParent "bin/AI Net.app" "bin/AI-Net-macOS-arm64.zip"
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::Apple Developer ID / Notarization secrets are unset. Building unsigned ad-hoc macOS test package (v0.2.0 updater compatible)."

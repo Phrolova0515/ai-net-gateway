@@ -278,3 +278,73 @@ func TestPendingRestart(t *testing.T) {
 		}
 	}
 }
+
+func TestServiceModeBlocksWebUpdateAndQuit(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := "https://github.com/owner/repo/releases/download/v0.3.0/"
+		json.NewEncoder(w).Encode(githubRelease{
+			TagName: "v0.3.0",
+			Assets: []releaseAsset{
+				{ID: 1, Name: releaseAssetName("linux", "amd64"), BrowserDownloadURL: base + "ainet-linux-amd64"},
+				{ID: 2, Name: "ainet.exe", BrowserDownloadURL: base + "ainet.exe"},
+				{ID: 3, Name: "AI-Net-macOS-arm64.zip", BrowserDownloadURL: base + "AI-Net-macOS-arm64.zip"},
+				{ID: 4, Name: "ainet-linux-arm64", BrowserDownloadURL: base + "ainet-linux-arm64"},
+				{ID: 5, Name: checksumAssetName, BrowserDownloadURL: base + checksumAssetName},
+				{ID: 6, Name: signatureAssetName, BrowserDownloadURL: base + signatureAssetName},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	origAPI, origRepo, origVer, origKey := releaseAPI, releaseRepo, appVersion, releasePublicKey
+	releaseAPI = srv.URL
+	releaseRepo = "owner/repo"
+	appVersion = "v0.2.0"
+	releasePublicKey = base64.StdEncoding.EncodeToString(der)
+	defer func() {
+		releaseAPI, releaseRepo, appVersion, releasePublicKey = origAPI, origRepo, origVer, origKey
+	}()
+
+	a := application{addr: host, owner: "test", serviceMode: true, quit: make(chan struct{}, 1)}
+	send := func(body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "http://"+host+"/setup", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer test")
+		r.Header.Set("Content-Type", "application/json")
+		a.ServeHTTP(w, r)
+		return w
+	}
+
+	// Web UI quit must be rejected in service mode (prevents exit-0 stopping Restart=on-failure service).
+	if w := send(`{"action":"quit"}`); w.Code != 409 {
+		t.Fatalf("expected 409 for quit in serviceMode, got %d (%s)", w.Code, w.Body.String())
+	}
+	select {
+	case <-a.quit:
+		t.Fatal("quit channel signaled in serviceMode")
+	default:
+	}
+
+	// Web UI apply-update (without managed:true) must be rejected in service mode.
+	if w := send(`{"action":"apply-update","selection":"abc"}`); w.Code != 409 {
+		t.Fatalf("expected 409 for unmanaged apply-update in serviceMode, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	// Web UI check-update disables direct install and guides user to terminal menu.
+	if w := send(`{"action":"check-update"}`); w.Code != 200 || strings.Contains(w.Body.String(), `"canInstall":true`) || !strings.Contains(w.Body.String(), "终端菜单") {
+		t.Fatalf("unexpected unmanaged check-update response: %d %s", w.Code, w.Body.String())
+	}
+
+	// Terminal menu check-update (managed:true) retains canInstall:true.
+	if w := send(`{"action":"check-update","managed":true}`); w.Code != 200 || !strings.Contains(w.Body.String(), `"canInstall":true`) {
+		t.Fatalf("expected managed check-update to allow install: %d %s", w.Code, w.Body.String())
+	}
+}

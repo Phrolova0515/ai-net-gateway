@@ -176,6 +176,14 @@ var (
 )
 
 func (s userService) upgrade(st serviceState, source string) error {
+	oldVersion := ""
+	if st.active == "active" {
+		if c, err := s.session(st); err == nil {
+			if d, err := c.status(); err == nil {
+				oldVersion = d.Version
+			}
+		}
+	}
 	dir, err := os.MkdirTemp(filepath.Dir(s.exe), ".stage-*")
 	if err != nil {
 		return err
@@ -191,18 +199,29 @@ func (s userService) upgrade(st serviceState, source string) error {
 		return err
 	}
 	defer os.Remove(next)
-	return s.swapAndVerify(st, appVersion, func() error {
+	return s.swapAndVerify(st, oldVersion, appVersion, func() error {
 		return os.Rename(next, s.exe)
 	})
 }
 
-func (s userService) swapAndVerify(st serviceState, wantVersion string, installFn func() error) error {
-	return s.swapAndVerifyWithRestore(st, wantVersion, installFn, os.Rename)
+func (s userService) verifyOfflineBinary(wantVersion string) error {
+	out, err := s.run(s.exe, "-version")
+	if err != nil {
+		return fmt.Errorf("新程序自检失败：%w", err)
+	}
+	if wantVersion != "" && !strings.Contains(out, "AI Net "+wantVersion) {
+		return fmt.Errorf("新程序版本不符（期望 %s，输出 %s）", safeText(wantVersion), safeText(out))
+	}
+	return nil
+}
+
+func (s userService) swapAndVerify(st serviceState, oldVersion, wantVersion string, installFn func() error) error {
+	return s.swapAndVerifyWithRestore(st, oldVersion, wantVersion, installFn, os.Rename)
 }
 
 func (s userService) swapAndVerifyWithRestore(
 	st serviceState,
-	wantVersion string,
+	oldVersion, wantVersion string,
 	installFn func() error,
 	restoreRename func(string, string) error,
 ) error {
@@ -242,12 +261,27 @@ func (s userService) swapAndVerifyWithRestore(
 			err = s.waitForVersion(st.pid, wantVersion)
 		}
 		if err != nil {
+			failedPID := 0
+			if cur, sErr := s.state(); sErr == nil && cur.pid != st.pid {
+				failedPID = cur.pid
+			}
 			if restore := restoreRename(prev, s.exe); restore != nil {
 				keepDir = true
 				return fmt.Errorf("更新失败（%v），恢复失败，旧程序保留在 %s：%w", err, prev, restore)
 			}
 			if restartErr := s.ctl("restart"); restartErr != nil {
-				return fmt.Errorf("更新失败（%v），已恢复旧程序文件，但重启旧服务失败：%w", err, restartErr)
+				return fmt.Errorf("更新失败（%v），已恢复旧程序到 %s，但重启旧服务失败：%w", err, s.exe, restartErr)
+			}
+			if verifyErr := s.waitForVersion(failedPID, oldVersion); verifyErr != nil {
+				return fmt.Errorf("更新失败（%v），已恢复旧程序到 %s，但未能确认旧服务恢复就绪：%w", err, s.exe, verifyErr)
+			}
+			return fmt.Errorf("更新失败，已恢复原程序并确认旧服务恢复就绪：%w", err)
+		}
+	} else {
+		if err = s.verifyOfflineBinary(wantVersion); err != nil {
+			if restore := restoreRename(prev, s.exe); restore != nil {
+				keepDir = true
+				return fmt.Errorf("更新失败（%v），恢复失败，旧程序保留在 %s：%w", err, prev, restore)
 			}
 			return fmt.Errorf("更新失败，已恢复原程序：%w", err)
 		}
@@ -255,7 +289,7 @@ func (s userService) swapAndVerifyWithRestore(
 	return os.Remove(prev)
 }
 
-func (s userService) waitForVersion(oldPID int, wantVersion string) error {
+func (s userService) waitForVersion(avoidPID int, wantVersion string) error {
 	deadline := time.Now().Add(upgradeWaitTimeout)
 	for time.Now().Before(deadline) {
 		st, err := s.state()
@@ -263,19 +297,19 @@ func (s userService) waitForVersion(oldPID int, wantVersion string) error {
 			return err
 		}
 		if st.active == "failed" {
-			return errors.New("新版本服务启动失败并已退出")
+			return errors.New("服务启动失败并已退出")
 		}
-		if st.active == "active" && st.pid > 0 && st.pid != oldPID {
+		if st.active == "active" && st.pid > 0 && st.pid != avoidPID {
 			if c, err := s.session(st); err == nil {
 				if d, err := c.status(); err == nil {
-					if d.Version == wantVersion {
+					if wantVersion == "" || d.Version == wantVersion {
 						return nil
 					}
-					return fmt.Errorf("新服务版本不符（期望 %s，实际 %s）", safeText(wantVersion), safeText(d.Version))
+					return fmt.Errorf("服务版本不符（期望 %s，实际 %s）", safeText(wantVersion), safeText(d.Version))
 				}
 			}
 		}
 		time.Sleep(upgradePollInterval)
 	}
-	return errors.New("等待新版本服务就绪超时")
+	return errors.New("等待服务就绪超时")
 }

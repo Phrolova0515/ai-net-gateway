@@ -169,7 +169,7 @@ func (m *consoleMenu) update(st serviceState) error {
 		return err
 	}
 	var info updateInfo
-	if err = c.post(edit{Action: "check-update"}, &info); err != nil {
+	if err = c.post(edit{Action: "check-update", Managed: true}, &info); err != nil {
 		return err
 	}
 	fmt.Fprintf(m.out, "服务版本 %s · 最新版本 %s\n%s\n", safeText(info.Current), safeText(info.Latest), safeText(info.Message))
@@ -180,9 +180,9 @@ func (m *consoleMenu) update(st serviceState) error {
 	if err != nil || answer == "0" {
 		return err
 	}
-	return m.service.swapAndVerify(st, info.Latest, func() error {
+	return m.service.swapAndVerify(st, info.Current, info.Latest, func() error {
 		var installed updateInfo
-		if err := c.post(edit{Action: "apply-update", Selection: info.Selection}, &installed); err != nil {
+		if err := c.post(edit{Action: "apply-update", Selection: info.Selection, Managed: true}, &installed); err != nil {
 			return err
 		}
 		if !installed.Applied {

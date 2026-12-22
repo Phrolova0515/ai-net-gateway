@@ -26,7 +26,7 @@
 **验收**
 
 - [x] 同一会话、同一设备身份在发现超时、列表短暂为空、恢复连接后，仍需用户交还控制才能重新接受 Agent 任务。覆盖 `run` 和 `grant` 两个入口。（已修复：`gateway.go` 新增会话级 `manualLocks` 并在发现失败后保留，控制台仅 `release` 可解除，`src/App.vue` 优先展示接管面板与“交还控制”；回归测试 `TestManualTakeoverSurvivesDiscoveryFailure` 已验证修复前失败、修复后通过。）
-- [x] 断连时仍应停止相关任务。保留禁止自动执行的状态，不自动恢复旧连接或放宽网络身份校验。同名或复用 IP 的新设备不能继承旧设备授权。（已通过 `TestDisconnectStopsRunningTaskAndRejectsIdentityReuse` 与 `TestDiscoveryFailureDiscardsAccess` 验证。）
+- [x] 断连时仍应停止相关任务。保留禁止自动执行的状态，不自动恢复旧连接或放宽网络身份校验。同名或复用 IP 的新设备不能继承旧设备授权。（已通过 `TestDisconnectStopsRunningTaskAndRejectsIdentityReuse`、`TestOfflineDeviceStopsRunningTask` 与 `TestDiscoveryFailureDiscardsAccess` 验证；节点留在列表但转为 `online=false` 时同样立即取消运行中任务。）
 
 ## P1 · 03 Mac 正式包缺少 Developer ID 签名与公证流程
 
@@ -48,7 +48,7 @@
 **验收**
 
 - [x] 明确 v0.2.0 用户的迁移方式，例如先发布旧格式兼容过渡版，或在发布说明中明确首次需手动安装。不能只验证新版升级到新版。（已明确双阶段方案并写入 `.github/workflows/release.yml` 发布说明：无 Developer ID 凭据时先发 `v0.2.0` 旧格式兼容过渡版将更新器升级到新版；启用正式签名包后，Release 说明明确提示仍停留在 `v0.2.0` 的用户通过过渡版或手动替换 `AI Net.app` 一次。）
-- [ ] 使用最终签名包验证升级，保留签名资源，核实应用标识、版本和签名有效性。异常路径、缺失文件、版本不符时保留旧版。验证成功和失败两条路径的暂存文件清理。（**代码与模拟回归已完成，待最终签名包真机验证**：`mac_bundle.go` 已改用 XML 解析 `Info.plist`，支持 `Contents/_CodeSignature/*`、`Contents/CodeResources` 与 `ditto` 目录项并完善暂存清理，`mac_verify_darwin.go` 已接入 `codesign --verify --deep --strict` 与 TeamIdentifier 校验；`TestMacBundleUpdate` 与 `TestMacSignedBundleUpgradeAndCleanup` 已覆盖保留签名资源、校验失败回退、异常路径/缺失文件/版本不符拒绝及成功/失败清理。仍需在配置 Developer ID 凭据后用最终签名包在 macOS 上做端到端升级复验。）
+- [ ] 使用最终签名包验证升级，保留签名资源，核实应用标识、版本和签名有效性。异常路径、缺失文件、版本不符时保留旧版。验证成功和失败两条路径的暂存文件清理。（**代码与模拟回归已完成，待最终签名包真机验证**：`mac_bundle.go` 已改用 XML 解析 `Info.plist`，支持 `Contents/_CodeSignature/*`、`Contents/CodeResources`、`ditto` 目录项并安全忽略有界 `__MACOSX/` 元数据目录，`release.yml` 已改用 `ditto --norsrc --keepParent`，`package_mac.go` 已改为校验 `.app` 目标并经独立临时目录原子替换；`mac_bundle_test.go` 纯模拟测试已与 `mac_verify_darwin_test.go` 原生 `codesign` 集成测试分离，确保三端通过。仍需在配置 Developer ID 凭据后用最终签名包在 macOS 上做端到端升级复验。）
 
 ## P2 · 05 Linux 在线更新未确认新服务就绪，失败后不能自动恢复
 
@@ -56,8 +56,8 @@
 
 **验收**
 
-- [x] 在线与本地更新都在新服务就绪后才删除备份。在线更新应以目标发布版本为准，不能直接沿用旧菜单进程的 `appVersion`。（已将 `console_linux.go` 菜单 7 与 `shortcut_linux.go` 菜单 9 统一接入 `swapAndVerify` / `waitForVersion(oldPID, wantVersion)`，在线更新传入 `info.Latest`，仅在新服务就绪并核验版本后删除 `.upgrade-*` 备份。）
-- [x] 在隔离环境模拟重启失败、新进程立即退出、就绪超时和版本不符。失败后旧程序能重新响应，配置和节点身份保持不变。若恢复也失败，应报告备份位置及失败原因。（已在 WSL Linux 中通过 `TestOnlineUpdateVerificationAndRollback` 与 `TestUpgradeRestoreFailureReportsBackupPath` 全量验证通过。）
+- [x] 在线与本地更新都在新服务就绪后才删除备份。在线更新应以目标发布版本为准，不能直接沿用旧菜单进程的 `appVersion`。（已将 `console_linux.go` 菜单 7 与 `shortcut_linux.go` 菜单 9 统一接入 `swapAndVerify` / `waitForVersion(avoidPID, wantVersion)`：运行态更新在新服务就绪并核验 `info.Latest` 后删备份，失败回滚重启后同步等待旧服务恢复就绪；停止态更新先通过 `ainet -version` 校验新程序再删备份；`serviceMode` 下禁止网页端绕过回滚直接 `apply-update` 或 `quit` 导致 `Restart=on-failure` 服务退出失联。）
+- [x] 在隔离环境模拟重启失败、新进程立即退出、就绪超时和版本不符。失败后旧程序能重新响应，配置和节点身份保持不变。若恢复也失败，应报告备份位置及失败原因。（已在 WSL Linux 中通过 `TestOnlineUpdateVerificationAndRollback`（含回滚恢复失败子用例）、`TestLocalUpdateRollback`（含停止态 `-version` 校验回滚）、`TestUpgradeRestoreFailureReportsBackupPath` 与 `TestServiceModeBlocksWebUpdateAndQuit` 全量验证通过。）
 
 ## P2 · 06 Linux 无控制终端时安装脚本未进入保存分支
 

@@ -20,6 +20,7 @@ import (
 
 type application struct {
 	dir, addr, owner, agent, wakeKey string
+	serviceMode                      bool
 	files                            http.Handler
 	mu                               sync.RWMutex
 	active                           profile
@@ -51,6 +52,7 @@ type edit struct {
 	ID        string `json:"id"`
 	URL       string `json:"url"`
 	Selection string `json:"selection"`
+	Managed   bool   `json:"managed,omitempty"`
 }
 
 var invalidName = regexp.MustCompile("[^a-z0-9-]+")
@@ -275,6 +277,10 @@ func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if q.Action == "quit" {
+			if a.serviceMode {
+				http.Error(w, "当前以 Linux 后台服务运行，请使用终端菜单 ainet 或 systemctl --user 管理服务", 409)
+				return
+			}
 			notifyUI(a.quit)
 			w.WriteHeader(204)
 			return
@@ -308,11 +314,20 @@ func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, err.Error(), 409)
 				return
 			}
+			if a.serviceMode && !q.Managed && info.Available {
+				info.CanInstall = false
+				info.Selection = ""
+				info.Message = "当前以 Linux 后台服务运行，请使用终端菜单 ainet（选项 7）执行带回滚保护的在线更新。"
+			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(info)
 			return
 		}
 		if q.Action == "apply-update" {
+			if a.serviceMode && !q.Managed {
+				http.Error(w, "当前以 Linux 后台服务运行，请使用终端菜单 ainet（选项 7）执行带回滚保护的在线更新", 409)
+				return
+			}
 			a.mu.RLock()
 			g := a.gateway
 			a.mu.RUnlock()

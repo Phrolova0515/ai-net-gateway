@@ -99,6 +99,15 @@ func TestLocalUpdateRollback(t *testing.T) {
 	if b, err := os.ReadFile(s.exe); err != nil || string(b) != "executable" {
 		t.Fatal(string(b), err)
 	}
+	// Stopped upgrade must verify the new binary before deleting backup.
+	sys.deny = "-version"
+	if s.upgrade(serviceState{active: "inactive"}, src) == nil {
+		t.Fatal("stopped upgrade accepted unverified binary")
+	}
+	if b, err := os.ReadFile(s.exe); err != nil || string(b) != "executable" {
+		t.Fatalf("stopped upgrade did not roll back failed binary: %q %v", b, err)
+	}
+	sys.deny = ""
 	if err := s.upgrade(serviceState{active: "inactive"}, src); err != nil {
 		t.Fatal(err)
 	}
@@ -119,13 +128,15 @@ func TestOnlineUpdateVerificationAndRollback(t *testing.T) {
 	}()
 
 	type scenario struct {
-		name           string
-		failFirstStart bool
-		postRestartSt  string // "active", "failed"
-		writeInstance  bool
-		newVersion     string
-		wantErr        bool
-		wantExe        string
+		name            string
+		failFirstStart  bool
+		postRestartSt   string // "active", "failed"
+		writeInstance   bool
+		newVersion      string
+		rollbackFails   bool
+		wantErr         bool
+		wantErrContains string
+		wantExe         string
 	}
 	cases := []scenario{
 		{
@@ -137,37 +148,51 @@ func TestOnlineUpdateVerificationAndRollback(t *testing.T) {
 			wantExe:       "new-v0.3.0-binary",
 		},
 		{
-			name:           "restart_failure",
-			failFirstStart: true,
-			postRestartSt:  "active",
-			writeInstance:  true,
-			newVersion:     "v0.3.0",
-			wantErr:        true,
-			wantExe:        "executable",
+			name:            "restart_failure",
+			failFirstStart:  true,
+			postRestartSt:   "active",
+			writeInstance:   true,
+			newVersion:      "v0.3.0",
+			wantErr:         true,
+			wantErrContains: "确认旧服务恢复就绪",
+			wantExe:         "executable",
 		},
 		{
-			name:          "immediate_exit",
-			postRestartSt: "failed",
-			writeInstance: false,
-			newVersion:    "v0.3.0",
-			wantErr:       true,
-			wantExe:       "executable",
+			name:            "immediate_exit",
+			postRestartSt:   "failed",
+			writeInstance:   false,
+			newVersion:      "v0.3.0",
+			wantErr:         true,
+			wantErrContains: "确认旧服务恢复就绪",
+			wantExe:         "executable",
 		},
 		{
-			name:          "readiness_timeout",
-			postRestartSt: "active",
-			writeInstance: false,
-			newVersion:    "v0.3.0",
-			wantErr:       true,
-			wantExe:       "executable",
+			name:            "readiness_timeout",
+			postRestartSt:   "active",
+			writeInstance:   false,
+			newVersion:      "v0.3.0",
+			wantErr:         true,
+			wantErrContains: "确认旧服务恢复就绪",
+			wantExe:         "executable",
 		},
 		{
-			name:          "version_mismatch_against_target_not_menu_appVersion",
-			postRestartSt: "active",
-			writeInstance: true,
-			newVersion:    "v0.2.0", // matches menu appVersion, NOT target v0.3.0!
-			wantErr:       true,
-			wantExe:       "executable",
+			name:            "version_mismatch_against_target_not_menu_appVersion",
+			postRestartSt:   "active",
+			writeInstance:   true,
+			newVersion:      "v0.2.0", // matches menu appVersion, NOT target v0.3.0!
+			wantErr:         true,
+			wantErrContains: "确认旧服务恢复就绪",
+			wantExe:         "executable",
+		},
+		{
+			name:            "rollback_recovery_unconfirmed",
+			postRestartSt:   "failed",
+			writeInstance:   false,
+			newVersion:      "v0.3.0",
+			rollbackFails:   true,
+			wantErr:         true,
+			wantErrContains: "未能确认旧服务恢复就绪",
+			wantExe:         "executable",
 		},
 	}
 
@@ -213,7 +238,12 @@ func TestOnlineUpdateVerificationAndRollback(t *testing.T) {
 						}
 						return "", nil
 					}
-					// Rollback restart: restore old running process serving v0.2.0.
+					// Rollback restart: restore old running process serving v0.2.0 (or fail recovery if tested).
+					if tc.rollbackFails {
+						currentPID = 0
+						activeState = "failed"
+						return "", nil
+					}
 					currentPID = 300
 					activeState = "active"
 					servedVersion = "v0.2.0"
@@ -290,6 +320,9 @@ func TestOnlineUpdateVerificationAndRollback(t *testing.T) {
 			if !tc.wantErr && err != nil {
 				t.Fatalf("unexpected error for %s: %v", tc.name, err)
 			}
+			if tc.wantErrContains != "" && !strings.Contains(err.Error(), tc.wantErrContains) {
+				t.Fatalf("error %q missing expected %q", err, tc.wantErrContains)
+			}
 
 			// Verify executable content matches expected (either upgraded or rolled back).
 			if b, err := os.ReadFile(svc.exe); err != nil || string(b) != tc.wantExe {
@@ -313,8 +346,8 @@ func TestOnlineUpdateVerificationAndRollback(t *testing.T) {
 					t.Fatalf("backup dir left behind: %s", e.Name())
 				}
 			}
-			// On rollback, verify the restored old service responds again with old version.
-			if tc.wantErr {
+			// On rollback, verify the restored old service responds again with old version (unless rollback failure was injected).
+			if tc.wantErr && !tc.rollbackFails {
 				st, err := svc.state()
 				if err != nil || st.active != "active" {
 					t.Fatalf("restored service not active: %+v %v", st, err)
@@ -341,6 +374,7 @@ func TestUpgradeRestoreFailureReportsBackupPath(t *testing.T) {
 	var backupPath string
 	err := s.swapAndVerifyWithRestore(
 		serviceState{active: "active", pid: 42},
+		"v0.2.0",
 		"v0.3.0",
 		func() error {
 			tmp := filepath.Join(filepath.Dir(s.exe), ".broken-new")

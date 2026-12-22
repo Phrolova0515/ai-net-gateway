@@ -44,10 +44,10 @@ const testCodeResourcesXML = `<?xml version="1.0" encoding="UTF-8"?>
 
 func macFixture(t *testing.T, omit, extra string) string {
 	t.Helper()
-	return macCustomFixture(t, omit, extra, nil, false)
+	return macCustomFixture(t, omit, extra, nil, false, nil)
 }
 
-func macCustomFixture(t *testing.T, omit, extra string, extraFiles map[string]string, withDirs bool) string {
+func macCustomFixture(t *testing.T, omit, extra string, extraFiles map[string]string, withDirs bool, rootEntries map[string]string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "update.zip")
 	f, err := os.Create(path)
@@ -68,6 +68,23 @@ func macCustomFixture(t *testing.T, omit, extra string, extraFiles map[string]st
 			if _, err := z.CreateHeader(hdr); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+	for name, body := range rootEntries {
+		if body == "" && len(name) > 0 && name[len(name)-1] == '/' {
+			hdr := &zip.FileHeader{Name: name}
+			hdr.SetMode(os.ModeDir | 0755)
+			if _, err := z.CreateHeader(hdr); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		out, err := z.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = out.Write([]byte(body)); err != nil {
+			t.Fatal(err)
 		}
 	}
 	files := map[string]string{
@@ -193,7 +210,22 @@ func TestMacSignedBundleUpgradeAndCleanup(t *testing.T) {
 	signedArchive := macCustomFixture(t, "", "", map[string]string{
 		macCodeSignatureDir + "/CodeResources": testCodeResourcesXML,
 		macCodeResources:                       "new-notarization-ticket",
-	}, true)
+	}, true, map[string]string{
+		"__MACOSX/":                              "",
+		"__MACOSX/AI Net.app/._Contents":         "appledouble",
+		"__MACOSX/AI Net.app/Contents/._Info.plist": "appledouble",
+	})
+
+	// Traversal inside __MACOSX must still be rejected.
+	badMeta := macCustomFixture(t, "", "", nil, true, map[string]string{
+		"__MACOSX/../evil": "bad",
+	})
+	if err := installMacArchiveWithVerify(t.Context(), badMeta, app, "v1.2.3",
+		func(context.Context, string, string) error { return nil },
+		func(string, string) error { t.Fatal("bad metadata reached swap"); return nil },
+	); err == nil {
+		t.Fatal("accepted traversal inside __MACOSX")
+	}
 
 	exchange := func(stage, target string) error {
 		temp := target + ".previous"
@@ -222,7 +254,9 @@ func TestMacSignedBundleUpgradeAndCleanup(t *testing.T) {
 		t.Fatalf("staging not cleaned after verification failure: %v %v", entries, err)
 	}
 
-	// Successful signed upgrade preserves signature & notarization resources and cleans up swapped old signed app.
+	// Successful mock signed upgrade preserves signature & notarization resources,
+	// ignores __MACOSX metadata, and cleans up swapped old signed app.
+	// Native macOS codesign verification is tested separately in mac_verify_darwin_test.go.
 	verified := false
 	err = installMacArchiveWithVerify(t.Context(), signedArchive, app, "v1.2.3",
 		func(_ context.Context, stage, target string) error {
@@ -233,7 +267,10 @@ func TestMacSignedBundleUpgradeAndCleanup(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(stage, filepath.FromSlash(macCodeSignatureDir+"/CodeResources"))); err != nil {
 				return err
 			}
-			return verifyMacBundle(t.Context(), stage, target)
+			if _, err := os.Stat(filepath.Join(stage, "__MACOSX")); !os.IsNotExist(err) {
+				t.Fatalf("__MACOSX must not be extracted into stage: %v", err)
+			}
+			return nil
 		},
 		exchange,
 	)

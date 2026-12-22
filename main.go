@@ -168,7 +168,7 @@ func launch(dir, path string, p profile, opts launchOptions) error {
 	}
 	defer ln.Close()
 	ui, _ := fs.Sub(assets, "dist")
-	a := &application{dir: dir, addr: ln.Addr().String(), owner: rand.Text(), agent: rand.Text(), wakeKey: rand.Text(), files: http.FileServer(http.FS(ui)), wake: make(chan struct{}, 1), quit: make(chan struct{}, 1)}
+	a := &application{dir: dir, addr: ln.Addr().String(), owner: rand.Text(), agent: rand.Text(), wakeKey: rand.Text(), serviceMode: opts.service, files: http.FileServer(http.FS(ui)), wake: make(chan struct{}, 1), quit: make(chan struct{}, 1)}
 	if opts.agents {
 		fmt.Println("AINET_AGENT_TOKEN =", a.agent)
 	}
