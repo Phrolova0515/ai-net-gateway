@@ -33,6 +33,8 @@ func init() { runtime.LockOSThread() }
 
 type instance struct {
 	Addr, Wake string
+	// Local CLI clients read the session agent token from this 0600 file.
+	Agent string `json:",omitempty"`
 	// Only systemd instances expose a menu session, in the 0600 instance file.
 	Owner string `json:",omitempty"`
 	PID   int    `json:",omitempty"`
@@ -119,7 +121,7 @@ func main() {
 		if loadJSON(path, &current) != nil || !current.valid() {
 			log.Fatal("请先启动 AI Net")
 		}
-		client(flag.Args(), current.Addr)
+		client(flag.Args(), current)
 		return
 	}
 	var p profile
@@ -166,9 +168,8 @@ func launch(dir, path string, p profile, opts launchOptions) error {
 	}
 	defer ln.Close()
 	ui, _ := fs.Sub(assets, "dist")
-	a := &application{dir: dir, addr: ln.Addr().String(), owner: rand.Text(), wakeKey: rand.Text(), files: http.FileServer(http.FS(ui)), wake: make(chan struct{}, 1), quit: make(chan struct{}, 1)}
+	a := &application{dir: dir, addr: ln.Addr().String(), owner: rand.Text(), agent: rand.Text(), wakeKey: rand.Text(), files: http.FileServer(http.FS(ui)), wake: make(chan struct{}, 1), quit: make(chan struct{}, 1)}
 	if opts.agents {
-		a.agent = rand.Text()
 		fmt.Println("AINET_AGENT_TOKEN =", a.agent)
 	}
 	if p.Role == "" {
@@ -197,7 +198,7 @@ func launch(dir, path string, p profile, opts launchOptions) error {
 		a.stop()
 		a.mu.Unlock()
 	}()
-	current := instance{Addr: a.addr, Wake: a.wakeKey}
+	current := instance{Addr: a.addr, Wake: a.wakeKey, Agent: a.agent}
 	if opts.service {
 		current.Owner, current.PID = a.owner, os.Getpid()
 	}
@@ -301,22 +302,34 @@ func (a *application) deviceSetup(ctx context.Context, l *link) {
 	}
 }
 
-func client(args []string, host string) {
+func client(args []string, current instance) {
+	if len(args) == 1 && args[0] == "token" {
+		if current.Agent == "" {
+			log.Fatal("当前运行中的 AI Net 未提供 Agent 令牌，请使用 -agents 启动或更新版本")
+		}
+		fmt.Println(current.Agent)
+		return
+	}
 	var r request
 	switch {
 	case len(args) == 1 && args[0] == "devices":
 		r.Action = "refresh"
+	case len(args) == 2 && args[0] == "grant":
+		r = request{Action: "grant", Device: args[1], User: "local"}
 	case len(args) == 3 && args[0] == "check":
 		r = request{Action: "run", Device: args[1], Check: args[2]}
 	default:
-		log.Fatal("ainet devices | ainet check <id> system|uptime|disk")
+		log.Fatal("ainet token | ainet devices | ainet grant <id> | ainet check <id> system|uptime|disk")
 	}
 	key := os.Getenv("AINET_AGENT_TOKEN")
+	if key == "" {
+		key = current.Agent
+	}
 	if key == "" {
 		log.Fatal("请设置本次会话的 AINET_AGENT_TOKEN")
 	}
 	body, _ := json.Marshal(r)
-	req, _ := http.NewRequest("POST", "http://"+host+"/api", bytes.NewReader(body))
+	req, _ := http.NewRequest("POST", "http://"+current.Addr+"/api", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+key)
 	c := http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

@@ -145,6 +145,7 @@ func (a *application) selectMode(p profile) error {
 		a.node = l
 		if p.Role == "manager" {
 			a.gateway = newGateway()
+			a.gateway.autoAgent = true
 			a.gateway.discover = l.discover
 			a.gateway.execute = l.execute
 			a.gateway.probe = l.probe

@@ -251,3 +251,36 @@ func fixtureQuality(d Device) quality {
 	}
 	return quality{Route: "unavailable", Measured: time.Now()}
 }
+
+func TestAutoAgentAccess(t *testing.T) {
+	g := fixtureGateway()
+	g.autoAgent = true
+	g.execute = func(_ context.Context, d Device, _, _ string) (string, error) {
+		return "ok-" + d.ID, nil
+	}
+	h := handler(g, host, "admin", "reader", http.NotFoundHandler())
+	post := func(key, body string, want int) string {
+		t.Helper()
+		r := httptest.NewRequest("POST", "http://"+host+"/api", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+key)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s: got %d (%s), want %d", body, w.Code, w.Body.String(), want)
+		}
+		return w.Body.String()
+	}
+	// Agent sees all visible devices including ungranted ones like jetson.
+	if s := post("reader", `{"action":"refresh"}`, 200); !strings.Contains(s, "jetson") {
+		t.Fatalf("expected jetson visible under autoAgent: %s", s)
+	}
+	// Agent can run read-only check on ungranted online device without manual pre-grant.
+	if s := post("reader", `{"action":"run","device":"jetson","check":"system"}`, 200); !strings.Contains(s, "ok-jetson") {
+		t.Fatalf("auto-grant run failed: %s", s)
+	}
+	// Agent still cannot revoke or bypass manual takeover.
+	post("reader", `{"action":"revoke","device":"jetson"}`, 403)
+	post("admin", `{"action":"manual","device":"jetson"}`, 200)
+	post("reader", `{"action":"run","device":"jetson","check":"system"}`, 409)
+}

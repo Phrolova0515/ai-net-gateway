@@ -35,6 +35,7 @@ type job struct {
 type gateway struct {
 	discover       discover
 	execute        execute
+	autoAgent      bool
 	refreshMu      sync.Mutex
 	mu             sync.Mutex
 	devices        []Device
@@ -111,7 +112,7 @@ func (g *gateway) snapshot(agent bool) any {
 	jobs := []job{}
 	for _, d := range g.devices {
 		a := g.grants[d.ID]
-		if agent && (a.User == "" || a.Manual) {
+		if agent && !g.autoAgent && (a.User == "" || a.Manual) {
 			continue
 		}
 		row := entry{Device: d, access: a, Busy: g.running[d.ID] != nil, Supported: command(d.OS, "system") != ""}
@@ -175,6 +176,10 @@ func (g *gateway) run(ctx context.Context, id, check, actor string) (job, error)
 	g.mu.Lock()
 	d, ok := g.find(id)
 	a := g.grants[id]
+	if ok && d.Online && !a.Manual && a.User == "" && g.autoAgent && actor == "Agent" && command(d.OS, "system") != "" {
+		a = access{User: "local"}
+		g.grants[id] = a
+	}
 	cmd := command(d.OS, check)
 	if !ok || !d.Online || a.User == "" || a.Manual || cmd == "" || g.running[id] != nil || len(g.running) >= 12 {
 		g.mu.Unlock()

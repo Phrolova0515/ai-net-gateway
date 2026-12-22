@@ -58,7 +58,7 @@ func handler(g *gateway, host, owner, agent string, files http.Handler) http.Han
 			http.Error(w, "无效参数", 400)
 			return
 		}
-		if isAgent && req.Action != "refresh" && req.Action != "run" {
+		if isAgent && req.Action != "refresh" && req.Action != "run" && !(g.autoAgent && req.Action == "grant") {
 			http.Error(w, "Agent 无权操作", 403)
 			return
 		}

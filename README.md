@@ -80,19 +80,17 @@
 
 ## 接入 AI Agent（可选）
 
-在管理端使用 `-agents` 启动前台控制台会生成独立的只读 Agent 令牌，供本地脚本或 AI 工具调用（返回 JSON）。同一账号已有实例运行时先退出该实例，Linux 菜单中可按 `6` 停止后台服务。
+AI Net 启动时默认会在当前用户的私有配置中生成独立的只读 Agent 会话令牌，本地 Agent 或终端直接执行 CLI 即可自动读取并访问（也可传 `-agents` 在终端打印令牌）：
 
 ```bash
-# 无窗口运行控制台并生成 Agent 令牌
-ainet -headless -agents
-
-# 在可信工具中通过环境变量调用
-export AINET_AGENT_TOKEN="<启动时输出的令牌>"
-ainet devices                    # 列出当前已授权且未被人工接管的设备
-ainet check <device-id> system   # 支持 system | uptime | disk
+ainet token                      # 输出当前会话的 Agent 令牌
+ainet devices                    # 列出当前可见设备及在线/延迟状态（JSON）
+ainet check <device-id> system   # 执行只读检查，支持 system | uptime | disk
 ```
 
-> Agent 令牌无权授权设备、修改配对、触发更新或打开 SSH 终端。所有配对记录保存在用户配置目录的 `AI Net` 文件夹中，授权状态与最近 100 条任务记录仅存于当前会话内存。
+仓库内置了配套 Agent Skill：[skills/ainet-gateway/SKILL.md](skills/ainet-gateway/SKILL.md)。安装后可直接用自然语言让 Agent 列出设备并检查指定机器状态。
+
+> Agent 令牌仅支持白名单只读检查，无法修改配对、触发更新或打开 SSH 终端；管理端点击 **「人工接管」** 后会立即禁止 Agent 访问该设备。所有配对记录保存在用户配置目录的 `AI Net` 文件夹中，授权状态与最近 100 条任务记录仅存于当前会话内存。
 
 ---
 
