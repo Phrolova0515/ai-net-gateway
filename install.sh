@@ -40,7 +40,7 @@ else
   TAG="$VERSION"
 fi
 
-BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+BASE_URL="${AINET_BASE_URL:-https://github.com/${REPO}/releases/download/${TAG}}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ainet-install.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -55,13 +55,20 @@ ACTUAL=$($SHA_TOOL "${TMP_DIR}/${ASSET}" | awk '{ print tolower($1) }')
 [ "$ACTUAL" = "$EXPECTED" ] || fail "SHA-256 校验失败，已中止安装（期望 ${EXPECTED}，实际 ${ACTUAL}）。"
 
 chmod 700 "${TMP_DIR}/${ASSET}"
-printf '校验通过，正在进入 AI Net 安装向导...\n\n'
 
-if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+# Test whether a controlling terminal can actually be opened for read/write.
+if (exec 3<>/dev/tty) 2>/dev/null; then
+  printf '校验通过，正在进入 AI Net 安装向导...\n\n'
   "${TMP_DIR}/${ASSET}" </dev/tty >/dev/tty 2>&1
 else
   OUT="./${ASSET}"
-  cp "${TMP_DIR}/${ASSET}" "$OUT"
-  chmod 755 "$OUT"
-  printf '当前不是交互终端，已将校验通过的程序保存到 %s\n请手动运行 %s 进入安装菜单。\n' "$OUT" "$OUT"
+  if (set -C; cat "${TMP_DIR}/${ASSET}" > "$OUT") 2>/dev/null; then
+    chmod 755 "$OUT"
+    printf '校验通过。当前无控制终端，已将程序保存到 %s\n请手动运行 %s 进入安装菜单。\n' "$OUT" "$OUT"
+  else
+    ALT="$(mktemp "./${ASSET}.${TAG}.XXXXXX")"
+    cat "${TMP_DIR}/${ASSET}" > "$ALT"
+    chmod 755 "$ALT"
+    printf '校验通过。当前无控制终端，且 %s 已存在（未覆盖原文件），已将新程序保存到 %s\n请手动运行 %s 进入安装菜单。\n' "$OUT" "$ALT" "$ALT"
+  fi
 fi

@@ -180,14 +180,16 @@ func (m *consoleMenu) update(st serviceState) error {
 	if err != nil || answer == "0" {
 		return err
 	}
-	var installed updateInfo
-	if err = c.post(edit{Action: "apply-update", Selection: info.Selection}, &installed); err != nil {
-		return err
-	}
-	if !installed.Applied {
-		return errors.New("更新尚未安装")
-	}
-	return m.service.ctl("restart")
+	return m.service.swapAndVerify(st, info.Latest, func() error {
+		var installed updateInfo
+		if err := c.post(edit{Action: "apply-update", Selection: info.Selection}, &installed); err != nil {
+			return err
+		}
+		if !installed.Applied {
+			return errors.New("更新尚未安装")
+		}
+		return nil
+	})
 }
 
 func printNetwork(w io.Writer, d setup) {

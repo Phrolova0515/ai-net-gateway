@@ -12,7 +12,7 @@ Use the local `ainet` CLI to discover and inspect remote devices through the run
 Resolve the executable in this order:
 1. `AINET_BIN` environment variable if set.
 2. `ainet` (or `ainet.exe` on Windows) on `PATH`.
-3. Repository / common local binary path such as `E:\AI_Net\bin\ainet.exe` (Windows) or `/usr/local/bin/ainet` / `~/.local/bin/ainet` (Linux/macOS).
+3. Installed release directory such as `E:\AI_Net\bin\release\<version>\ainet.exe` (Windows) or `~/.local/bin/ainet` / `/usr/local/bin/ainet` (Linux/macOS). Avoid picking ad-hoc development builds under `bin/dev/` unless explicitly testing a dev build; run `ainet -version` to confirm which version is actually invoked.
 
 ## 2. Token & Session Access
 
@@ -32,7 +32,7 @@ All `devices`, `grant`, and `check` commands output JSON to stdout:
 
 ```bash
 ainet token                              # Print current session agent token
-ainet devices                            # Refresh & list visible devices (id, name, os, ip, online, manual, user, quality)
+ainet devices                            # Refresh & list visible devices (id, name, os, ip, online, manual, revoked, user, quality)
 ainet grant <device-id>                  # Explicitly grant read-only access to a device (auto-granted on check in embedded manager mode)
 ainet check <device-id> system           # OS / kernel / architecture info
 ainet check <device-id> uptime           # System uptime and load
@@ -58,7 +58,8 @@ When the user asks to inspect or control a named device (e.g. "看看 rm10-b1 �
    - If the target device is not in the list, report all currently visible devices and check whether it is registered/online in Tailscale/Headscale.
 3. **Respect live device state**:
    - If `online` is `false`: tell the user the device is offline; do not run checks.
-   - If `manual` is `true`: tell the user the device is currently under **人工接管 (manual takeover)** and wait until they click **交还控制** in AI Net.
+   - If `manual` is `true`: tell the user the device is currently under **人工接管 (manual takeover)** and wait until they click **交还控制** in AI Net (manual lock persists even across transient discovery failures).
+   - If `revoked` is `true`: tell the user authorization was explicitly **撤销授权 (revoked)** in the AI Net console; Agent cannot self-regrant (`grant` and `check` will be rejected) until the user explicitly clicks **授权只读检查** in the console.
    - If `supported` is `false`: tell the user that OS is not supported for checks.
 4. **Execute requested checks**:
    - Run `ainet check <id> <check>` for the requested item(s) (`system`, `uptime`, `disk`). For a general "状态怎么样 / 巡检一下" request, run all three checks (`system`, `uptime`, `disk`).

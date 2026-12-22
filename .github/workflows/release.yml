@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (e.g. v0.2.0)'
+        description: 'Release version tag (e.g. v0.2.1)'
         required: true
         type: string
 
@@ -15,8 +15,11 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  build-core:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      public_key: ${{ steps.signing.outputs.public }}
     steps:
       - name: Validate stable release tag
         id: meta
@@ -96,20 +99,173 @@ jobs:
           CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -tags "$TAGS" -ldflags "$COMMON" -o bin/ainet-linux-amd64 .
           CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -tags "$TAGS" -ldflags "$COMMON" -o bin/ainet-linux-arm64 .
 
-          go run package_mac.go -version "$TAG"
+      - name: Upload built binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-binaries
+          path: |
+            bin/ainet.exe
+            bin/ainet-macos-arm64
+            bin/ainet-linux-amd64
+            bin/ainet-linux-arm64
+          retention-days: 1
 
+  package-macos:
+    needs: build-core
+    runs-on: macos-15
+    outputs:
+      signed: ${{ steps.mac.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.build-core.outputs.tag }}
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Download macOS binary
+        uses: actions/download-artifact@v4
+        with:
+          name: core-binaries
+          path: bin
+
+      - name: Package, sign, and notarize macOS app
+        id: mac
+        shell: bash
+        env:
+          TAG: ${{ needs.build-core.outputs.tag }}
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          chmod 755 bin/ainet-macos-arm64
+
+          if [[ -n "$APPLE_CERT_P12_BASE64" && -n "$APPLE_CERT_PASSWORD" && -n "$APPLE_SIGNING_IDENTITY" && -n "$APPLE_NOTARY_KEY_BASE64" && -n "$APPLE_NOTARY_KEY_ID" && -n "$APPLE_NOTARY_ISSUER_ID" ]]; then
+            go run package_mac.go -version "$TAG" -in bin/ainet-macos-arm64 -out-app "bin/AI Net.app"
+
+            KEYCHAIN="${RUNNER_TEMP}/ainet-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            CERT_FILE="${RUNNER_TEMP}/developer-id.p12"
+            NOTARY_KEY="${RUNNER_TEMP}/notary-key.p8"
+
+            echo "$APPLE_CERT_P12_BASE64" | base64 --decode > "$CERT_FILE"
+            echo "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$NOTARY_KEY"
+            chmod 600 "$CERT_FILE" "$NOTARY_KEY"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+            security import "$CERT_FILE" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN"
+            security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "bin/AI Net.app"
+            codesign --verify --deep --strict --verbose=2 "bin/AI Net.app"
+
+            ditto -c -k --sequesterRsrc --keepParent "bin/AI Net.app" "${RUNNER_TEMP}/notarize.zip"
+            xcrun notarytool submit "${RUNNER_TEMP}/notarize.zip" \
+              --key "$NOTARY_KEY" \
+              --key-id "$APPLE_NOTARY_KEY_ID" \
+              --issuer "$APPLE_NOTARY_ISSUER_ID" \
+              --wait
+
+            xcrun stapler staple "bin/AI Net.app"
+            xcrun stapler validate "bin/AI Net.app"
+            codesign --verify --deep --strict --verbose=2 "bin/AI Net.app"
+            spctl --assess --type execute --verbose=4 "bin/AI Net.app"
+
+            ditto -c -k --sequesterRsrc --keepParent "bin/AI Net.app" "bin/AI-Net-macOS-arm64.zip"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Apple Developer ID / Notarization secrets are unset. Building unsigned ad-hoc macOS test package (v0.2.0 updater compatible)."
+            go run package_mac.go -version "$TAG" -in bin/ainet-macos-arm64 -out "bin/AI-Net-macOS-arm64.zip"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cleanup macOS signing material
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/developer-id.p12" "${RUNNER_TEMP}/notary-key.p8" "${RUNNER_TEMP}/notarize.zip"
+          if [[ -f "${RUNNER_TEMP}/ainet-signing.keychain-db" ]]; then
+            security delete-keychain "${RUNNER_TEMP}/ainet-signing.keychain-db" || true
+          fi
+
+      - name: Upload macOS package
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-package
+          path: bin/AI-Net-macOS-arm64.zip
+          retention-days: 1
+
+  publish-release:
+    needs: [build-core, package-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.build-core.outputs.tag }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: core-binaries
+          path: bin
+
+      - name: Download macOS package
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-package
+          path: bin
+
+      - name: Generate checksums and release notice
+        shell: bash
+        env:
+          TAG: ${{ needs.build-core.outputs.tag }}
+          MAC_SIGNED: ${{ needs.package-macos.outputs.signed }}
+        run: |
+          set -euo pipefail
           (
             cd bin
             sha256sum ainet.exe ainet-linux-amd64 ainet-linux-arm64 AI-Net-macOS-arm64.zip > SHA256SUMS.txt
           )
           cat bin/SHA256SUMS.txt
 
+          if [[ "$MAC_SIGNED" == "true" ]]; then
+            cat > release-notes.md <<'EOF'
+          > **macOS 签名与升级说明**
+          > 本次发布的 `AI-Net-macOS-arm64.zip` 已完成 Apple Developer ID 签名与公证（含 `Contents/_CodeSignature/CodeResources` 与公证票据）。
+          > - 已安装含新版更新器的过渡版本（`v0.2.1` 及以上）的用户可直接通过应用内一键更新升级。
+          > - 仍停留在 `v0.2.0` 的 macOS 用户，因旧版更新器不接受签名资源目录，请先升级至未签名过渡版或手动下载本版本替换 `AI Net.app` 一次，后续即可正常一键更新。
+          EOF
+          else
+            cat > release-notes.md <<'EOF'
+          > **macOS 测试包说明**
+          > 当前发布环境未配置 Apple Developer ID 凭据，本次 `AI-Net-macOS-arm64.zip` 为**未经过 Apple 签名与公证的测试包（ad-hoc）**，在 macOS 默认安全设置下首次打开可能被 Gatekeeper 拦截。
+          > 本包保留 `v0.2.0` 旧格式兼容结构，可作为 `v0.2.0` macOS 客户端的过渡升级包，先将更新器升级至支持 Apple 签名资源的新版本。
+          EOF
+          fi
+
       - name: Sign checksums for the selected repository and tag
-        if: steps.signing.outputs.public != ''
+        if: needs.build-core.outputs.public_key != ''
         env:
           KEY: ${{ secrets.AI_NET_SIGNING_KEY }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          PUBLIC_KEY: ${{ steps.signing.outputs.public }}
+          TAG: ${{ needs.build-core.outputs.tag }}
+          PUBLIC_KEY: ${{ needs.build-core.outputs.public_key }}
         run: |
           set -euo pipefail
           node <<'JS'
@@ -127,7 +283,8 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.build-core.outputs.tag }}
+          body_path: release-notes.md
           generate_release_notes: true
           files: |
             bin/ainet.exe

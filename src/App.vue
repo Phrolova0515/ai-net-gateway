@@ -328,7 +328,7 @@ onUnmounted(() => {
               <span>{{ d.online ? latency(d.quality?.rttMs) : '' }}</span>
             </span>
             <span class="grant" :class="{ waiting: !d.user, manual: d.manual }">{{
-              !d.supported ? '不支持' : d.manual ? '人工接管' : d.user ? '已授权' : '待授权'
+              !d.supported ? '不支持' : d.manual ? '人工接管' : d.user ? '已授权' : d.revoked ? '已撤销' : '待授权'
             }}</span>
             <ChevronRight class="arrow" />
           </button>
@@ -352,9 +352,52 @@ onUnmounted(() => {
         <div v-if="!device.supported || !device.online" class="empty">
           <Unplug />{{ device.online ? '暂不支持该系统的检查命令' : '设备离线，暂时无法执行任务' }}
         </div>
+        <template v-else-if="device.manual">
+          <h3><Hand />已由你接管</h3>
+          <p v-if="!device.user">
+            设备曾断开连接，原会话授权已清除，自动检查仍处于暂停状态。点击下方按钮交还控制后可重新授权或恢复检查。
+          </p>
+          <p v-else>
+            网关已暂停向这台设备派发任务。{{
+              embedded
+                ? '请确认设备端已允许 SSH 终端，且本机 SSH 服务已启动。'
+                : '请在本机终端中执行下方命令，退出 SSH 后再交还控制。'
+            }}
+          </p>
+          <button
+            class="outline"
+            v-if="embedded && device.user"
+            :disabled="busy"
+            @click="terminalDevice = device"
+          >
+            <Terminal />打开 SSH 终端
+          </button>
+          <ShellTerminal
+            v-if="embedded && device.user && terminalDevice"
+            :key="session"
+            :device="terminalDevice"
+            @retry="session++"
+            @close="closeTerminal"
+          />
+          <div v-if="!embedded && device.user" class="output-box">
+            <pre>{{ login }}</pre>
+            <button @click="copy('login', login)">
+              {{ copied === 'login' ? '已复制' : '复制 SSH 命令' }}
+            </button>
+          </div>
+          <button class="primary" :disabled="changing || busy" @click="control('release')">
+            交还控制
+          </button>
+        </template>
         <form v-else-if="!device.user" @submit.prevent="control('grant')">
           <h3><LockKeyhole />设备授权</h3>
-          <p>允许控制台和已接入的 Agent 在本次会话中检查系统信息、运行时间和磁盘用量。</p>
+          <p v-if="device.revoked">
+            已撤销本次会话授权。在控制台重新授权前，Agent 无法恢复对该设备的只读检查。
+          </p>
+          <p v-else-if="embedded">
+            内置管理端默认允许已接入的 Agent 对在线设备执行只读检查；如需在控制台直接操作或人工接管，请先授权本次会话。
+          </p>
+          <p v-else>允许控制台和已接入的 Agent 在本次会话中检查系统信息、运行时间和磁盘用量。</p>
           <label v-if="!embedded"
             >SSH 用户名<input
               v-model.trim="username"
@@ -367,35 +410,6 @@ onUnmounted(() => {
             <ShieldCheck />授权只读检查
           </button>
         </form>
-        <template v-else-if="device.manual">
-          <h3><Hand />已由你接管</h3>
-          <p>
-            网关已暂停向这台设备派发任务。{{
-              embedded
-                ? '请确认设备端已允许 SSH 终端，且本机 SSH 服务已启动。'
-                : '请在本机终端中执行下方命令，退出 SSH 后再交还控制。'
-            }}
-          </p>
-          <button class="outline" v-if="embedded" :disabled="busy" @click="terminalDevice = device">
-            <Terminal />打开 SSH 终端
-          </button>
-          <ShellTerminal
-            v-if="embedded && terminalDevice"
-            :key="session"
-            :device="terminalDevice"
-            @retry="session++"
-            @close="closeTerminal"
-          />
-          <div v-if="!embedded" class="output-box">
-            <pre>{{ login }}</pre>
-            <button @click="copy('login', login)">
-              {{ copied === 'login' ? '已复制' : '复制 SSH 命令' }}
-            </button>
-          </div>
-          <button class="primary" :disabled="changing || busy" @click="control('release')">
-            交还控制
-          </button>
-        </template>
         <template v-else>
           <h3><Activity />只读检查</h3>
           <div class="checks">
@@ -459,8 +473,9 @@ onUnmounted(() => {
     </p>
     <h3>Agent 调用</h3>
     <p>
-      使用 <code>ainet -agents</code> 启动，向可信工具单独提供
-      <code>AINET_AGENT_TOKEN</code>。接管或撤销授权将阻止新任务，已发出的远端命令可能仍会完成。
+      启动时会自动在本机私有配置中生成只读 Agent 会话令牌，也可用 <code>ainet -agents</code>
+      打印并通过 <code>AINET_AGENT_TOKEN</code> 传入。内置管理端默认允许首次只读巡检；一旦在控制台「人工接管」或「撤销授权」，Agent
+      将被立即阻止且无法自行恢复，直到控制台「交还控制」或重新授权。已发出的远端命令可能仍会完成。
     </p>
   </dialog>
 </template>

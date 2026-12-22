@@ -11,8 +11,9 @@ import (
 )
 
 type access struct {
-	User   string `json:"user"`
-	Manual bool   `json:"manual"`
+	User    string `json:"user"`
+	Manual  bool   `json:"manual"`
+	Revoked bool   `json:"revoked,omitempty"`
 }
 type entry struct {
 	Device
@@ -44,6 +45,8 @@ type gateway struct {
 	cancelProbes   context.CancelFunc
 	pendingMeasure bool
 	grants         map[string]access
+	revoked        map[string]bool
+	manualLocks    map[string]bool
 	running        map[string]context.CancelFunc
 	history        []*job
 	seq            int
@@ -53,8 +56,9 @@ type gateway struct {
 func newGateway() *gateway {
 	g := &gateway{
 		discover: tailscale, execute: ssh,
-		grants: map[string]access{}, running: map[string]context.CancelFunc{},
-		probe: networkProbe(&local.Client{}), samples: map[Device]*quality{},
+		grants: map[string]access{}, revoked: map[string]bool{}, manualLocks: map[string]bool{},
+		running: map[string]context.CancelFunc{},
+		probe:   networkProbe(&local.Client{}), samples: map[Device]*quality{},
 	}
 	return g
 }
@@ -87,6 +91,11 @@ func (g *gateway) refresh(ctx context.Context) error {
 			delete(g.grants, id)
 		}
 	}
+	for id := range g.running {
+		if _, ok := g.find(id); !ok {
+			g.stop(id)
+		}
+	}
 	return err
 }
 
@@ -112,6 +121,12 @@ func (g *gateway) snapshot(agent bool) any {
 	jobs := []job{}
 	for _, d := range g.devices {
 		a := g.grants[d.ID]
+		if g.manualLocks[d.ID] {
+			a.Manual = true
+		}
+		if g.revoked[d.ID] {
+			a.Revoked = true
+		}
 		if agent && !g.autoAgent && (a.User == "" || a.Manual) {
 			continue
 		}
@@ -135,6 +150,10 @@ func (g *gateway) snapshot(agent bool) any {
 }
 
 func (g *gateway) mode(id, action, user string) error {
+	return g.modeFor(id, action, user, false)
+}
+
+func (g *gateway) modeFor(id, action, user string, byAgent bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	d, ok := g.find(id)
@@ -144,25 +163,49 @@ func (g *gateway) mode(id, action, user string) error {
 	a := g.grants[id]
 	switch action {
 	case "grant":
+		if g.manualLocks[id] || a.Manual {
+			return errors.New("设备处于人工接管状态，请先交还控制")
+		}
+		if byAgent {
+			if !g.autoAgent {
+				return errors.New("Agent 无权操作")
+			}
+			if g.revoked[id] {
+				return errors.New("设备授权已被控制台撤销，请先在控制台重新授权")
+			}
+		}
 		if !username.MatchString(user) || a.User != "" || command(d.OS, "system") == "" || !d.Online {
 			return errors.New("请检查在线状态、授权状态和 SSH 用户名")
+		}
+		if !byAgent {
+			delete(g.revoked, id)
 		}
 		g.grants[id] = access{User: user}
 	case "revoke":
 		g.stop(id)
 		delete(g.grants, id)
-	case "manual", "release":
+		delete(g.manualLocks, id)
+		g.revoked[id] = true
+	case "manual":
 		if a.User == "" {
 			return errors.New("设备尚未授权")
 		}
-		if action == "release" && g.running[id] != nil {
+		a.Manual = true
+		g.stop(id)
+		g.grants[id] = a
+		g.manualLocks[id] = true
+	case "release":
+		if a.User == "" && !g.manualLocks[id] {
+			return errors.New("设备尚未授权")
+		}
+		if g.running[id] != nil {
 			return errors.New("请先关闭终端或等待检查结束")
 		}
-		a.Manual = action == "manual"
-		if a.Manual {
-			g.stop(id)
+		delete(g.manualLocks, id)
+		if a.User != "" {
+			a.Manual = false
+			g.grants[id] = a
 		}
-		g.grants[id] = a
 	default:
 		return errors.New("无效操作")
 	}
@@ -176,12 +219,12 @@ func (g *gateway) run(ctx context.Context, id, check, actor string) (job, error)
 	g.mu.Lock()
 	d, ok := g.find(id)
 	a := g.grants[id]
-	if ok && d.Online && !a.Manual && a.User == "" && g.autoAgent && actor == "Agent" && command(d.OS, "system") != "" {
+	cmd := command(d.OS, check)
+	if ok && d.Online && cmd != "" && !a.Manual && !g.manualLocks[id] && !g.revoked[id] && a.User == "" && g.autoAgent && actor == "Agent" {
 		a = access{User: "local"}
 		g.grants[id] = a
 	}
-	cmd := command(d.OS, check)
-	if !ok || !d.Online || a.User == "" || a.Manual || cmd == "" || g.running[id] != nil || len(g.running) >= 12 {
+	if !ok || !d.Online || a.User == "" || a.Manual || g.manualLocks[id] || g.revoked[id] || cmd == "" || g.running[id] != nil || len(g.running) >= 12 {
 		g.mu.Unlock()
 		return job{}, errors.New("请确认设备在线、已授权且空闲，并选择支持的检查项")
 	}

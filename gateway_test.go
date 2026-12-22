@@ -284,3 +284,177 @@ func TestAutoAgentAccess(t *testing.T) {
 	post("admin", `{"action":"manual","device":"jetson"}`, 200)
 	post("reader", `{"action":"run","device":"jetson","check":"system"}`, 409)
 }
+
+func TestAutoAgentRevokeBlocksUntilConsoleGrant(t *testing.T) {
+	g := fixtureGateway()
+	g.autoAgent = true
+	calls := 0
+	g.execute = func(_ context.Context, d Device, _, _ string) (string, error) {
+		calls++
+		return "ok-" + d.ID, nil
+	}
+	h := handler(g, host, "admin", "reader", http.NotFoundHandler())
+	post := func(key, body string, want int) string {
+		t.Helper()
+		r := httptest.NewRequest("POST", "http://"+host+"/api", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+key)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s (%s): got %d (%s), want %d", key, body, w.Code, w.Body.String(), want)
+		}
+		return w.Body.String()
+	}
+
+	// Console grants then takes manual control -> Agent blocked.
+	post("admin", `{"action":"grant","device":"jetson","user":"local"}`, 200)
+	post("admin", `{"action":"manual","device":"jetson"}`, 200)
+	post("reader", `{"action":"run","device":"jetson","check":"system"}`, 409)
+	if calls != 0 {
+		t.Fatalf("expected 0 execute calls under manual lock, got %d", calls)
+	}
+
+	// Console releases then explicitly revokes -> Agent must stay blocked for both run and grant.
+	post("admin", `{"action":"release","device":"jetson"}`, 200)
+	post("admin", `{"action":"revoke","device":"jetson"}`, 200)
+	post("reader", `{"action":"run","device":"jetson","check":"system"}`, 409)
+	post("reader", `{"action":"grant","device":"jetson","user":"local"}`, 409)
+	if calls != 0 {
+		t.Fatalf("expected 0 execute calls after revoke, got %d", calls)
+	}
+
+	// Refresh and invalid check must not clear revoked state.
+	if s := post("reader", `{"action":"refresh"}`, 200); !strings.Contains(s, `"revoked":true`) {
+		t.Fatalf("expected revoked flag preserved after refresh: %s", s)
+	}
+	post("reader", `{"action":"run","device":"jetson","check":"shell"}`, 409)
+	post("reader", `{"action":"run","device":"jetson","check":"system"}`, 409)
+	post("reader", `{"action":"grant","device":"jetson","user":"local"}`, 409)
+	if calls != 0 {
+		t.Fatalf("expected 0 execute calls after refresh/invalid check, got %d", calls)
+	}
+
+	// Explicit console re-grant restores Agent inspection.
+	post("admin", `{"action":"grant","device":"jetson","user":"local"}`, 200)
+	if s := post("reader", `{"action":"run","device":"jetson","check":"system"}`, 200); !strings.Contains(s, "ok-jetson") {
+		t.Fatalf("expected run to succeed after console re-grant: %s", s)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 execute call after console re-grant, got %d", calls)
+	}
+}
+
+func TestManualTakeoverSurvivesDiscoveryFailure(t *testing.T) {
+	g := fixtureGateway()
+	g.autoAgent = true
+	calls := 0
+	g.execute = func(_ context.Context, d Device, _, _ string) (string, error) {
+		calls++
+		return "ok-" + d.ID, nil
+	}
+	h := handler(g, host, "admin", "reader", http.NotFoundHandler())
+	post := func(key, body string, want int) string {
+		t.Helper()
+		r := httptest.NewRequest("POST", "http://"+host+"/api", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+key)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s (%s): got %d (%s), want %d", key, body, w.Code, w.Body.String(), want)
+		}
+		return w.Body.String()
+	}
+
+	// Refresh device list, then put rk3588 under manual takeover.
+	post("admin", `{"action":"refresh"}`, 200)
+	post("admin", `{"action":"manual","device":"rk3588"}`, 200)
+
+	// Simulate discovery timeout returning empty list + error.
+	g.discover = func(context.Context) ([]Device, error) {
+		return nil, context.DeadlineExceeded
+	}
+	if err := g.refresh(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+
+	// Simulate transient empty device list without error.
+	g.discover = func(context.Context) ([]Device, error) {
+		return []Device{}, nil
+	}
+	if err := g.refresh(t.Context()); err != nil {
+		t.Fatalf("unexpected empty refresh error: %v", err)
+	}
+
+	// Restore original device list.
+	g.discover = fixtureDevices
+	if err := g.refresh(t.Context()); err != nil {
+		t.Fatalf("unexpected restore refresh error: %v", err)
+	}
+
+	// Without console release, both Agent run and grant must be rejected.
+	post("reader", `{"action":"run","device":"rk3588","check":"disk"}`, 409)
+	post("reader", `{"action":"grant","device":"rk3588","user":"local"}`, 409)
+	post("admin", `{"action":"grant","device":"rk3588","user":"local"}`, 409)
+	if calls != 0 {
+		t.Fatalf("expected 0 execute calls before release, got %d", calls)
+	}
+
+	// Console releases manual control -> Agent can inspect again under autoAgent.
+	post("admin", `{"action":"release","device":"rk3588"}`, 200)
+	if s := post("reader", `{"action":"run","device":"rk3588","check":"disk"}`, 200); !strings.Contains(s, `"status":"done"`) {
+		t.Fatalf("expected run done after release: %s", s)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 execute call after release, got %d", calls)
+	}
+}
+
+func TestDisconnectStopsRunningTaskAndRejectsIdentityReuse(t *testing.T) {
+	g := fixtureGateway()
+	started := make(chan struct{}, 1)
+	g.execute = func(ctx context.Context, _ Device, _, _ string) (string, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	done := make(chan job, 1)
+	go func() {
+		j, err := g.run(t.Context(), "rk3588", "system", "Agent")
+		if err != nil {
+			t.Error(err)
+		}
+		done <- j
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("task did not start")
+	}
+	// Device disappears -> running task must be stopped.
+	g.discover = func(context.Context) ([]Device, error) { return nil, context.DeadlineExceeded }
+	if err := g.refresh(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+	select {
+	case j := <-done:
+		if j.Status != "stopped" {
+			t.Fatalf("expected stopped status on disconnect, got %+v", j)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("running task was not stopped on disconnect")
+	}
+
+	// A new device reusing the same name and IP with a different ID must not inherit prior grants.
+	g.discover = func(context.Context) ([]Device, error) {
+		return []Device{{ID: "rk3588-new-identity", Name: "RK3588", OS: "Linux", IP: "100.64.0.11", Online: true}}, nil
+	}
+	g.execute = func(context.Context, Device, string, string) (string, error) {
+		t.Fatal("new device inherited stale grant")
+		return "", nil
+	}
+	if _, err := g.run(t.Context(), "rk3588-new-identity", "system", "Agent"); err == nil {
+		t.Fatal("expected ungranted new device with reused name/IP to be rejected")
+	}
+}

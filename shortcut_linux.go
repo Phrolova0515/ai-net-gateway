@@ -170,11 +170,13 @@ func (m *consoleMenu) localUpdate(st serviceState) error {
 	return err
 }
 
+var (
+	upgradeWaitTimeout  = 12 * time.Second
+	upgradePollInterval = 300 * time.Millisecond
+)
+
 func (s userService) upgrade(st serviceState, source string) error {
-	if st.active != "active" && st.active != "inactive" && st.active != "failed" {
-		return errors.New("服务正在切换状态，请稍后重试")
-	}
-	dir, err := os.MkdirTemp(filepath.Dir(s.exe), ".upgrade-*")
+	dir, err := os.MkdirTemp(filepath.Dir(s.exe), ".stage-*")
 	if err != nil {
 		return err
 	}
@@ -184,51 +186,96 @@ func (s userService) upgrade(st serviceState, source string) error {
 		return err
 	}
 	defer src.Close()
-	next, prev := filepath.Join(dir, "new"), filepath.Join(dir, "previous")
+	next := filepath.Join(dir, "new")
 	if err = writeExclusive(next, src, 0700); err != nil {
 		return err
 	}
 	defer os.Remove(next)
+	return s.swapAndVerify(st, appVersion, func() error {
+		return os.Rename(next, s.exe)
+	})
+}
+
+func (s userService) swapAndVerify(st serviceState, wantVersion string, installFn func() error) error {
+	return s.swapAndVerifyWithRestore(st, wantVersion, installFn, os.Rename)
+}
+
+func (s userService) swapAndVerifyWithRestore(
+	st serviceState,
+	wantVersion string,
+	installFn func() error,
+	restoreRename func(string, string) error,
+) error {
+	if st.active != "active" && st.active != "inactive" && st.active != "failed" {
+		return errors.New("服务正在切换状态，请稍后重试")
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(s.exe), ".upgrade-*")
+	if err != nil {
+		return err
+	}
+	keepDir := false
+	defer func() {
+		if !keepDir {
+			os.Remove(dir)
+		}
+	}()
+	prev := filepath.Join(dir, "previous")
 	if err = os.Link(s.exe, prev); err != nil {
 		return err
 	}
-	if err = os.Rename(next, s.exe); err != nil {
+	if err = installFn(); err != nil {
+		curSt, curErr := os.Lstat(s.exe)
+		prevSt, prevErr := os.Lstat(prev)
+		if curErr != nil || (prevErr == nil && !os.SameFile(curSt, prevSt)) {
+			if restore := restoreRename(prev, s.exe); restore != nil {
+				keepDir = true
+				return fmt.Errorf("更新失败（%v），恢复失败，旧程序保留在 %s：%w", err, prev, restore)
+			}
+			return fmt.Errorf("更新失败，已恢复原程序：%w", err)
+		}
 		os.Remove(prev)
 		return err
 	}
 	if st.active == "active" {
 		err = s.ctl("restart")
 		if err == nil {
-			err = s.waitForVersion(st.pid)
+			err = s.waitForVersion(st.pid, wantVersion)
 		}
 		if err != nil {
-			if restore := os.Rename(prev, s.exe); restore != nil {
-				return fmt.Errorf("更新失败（%v），旧程序保留在 %s：%w", err, prev, restore)
+			if restore := restoreRename(prev, s.exe); restore != nil {
+				keepDir = true
+				return fmt.Errorf("更新失败（%v），恢复失败，旧程序保留在 %s：%w", err, prev, restore)
 			}
-			return errors.Join(fmt.Errorf("更新失败，已恢复原程序：%w", err), s.ctl("restart"))
+			if restartErr := s.ctl("restart"); restartErr != nil {
+				return fmt.Errorf("更新失败（%v），已恢复旧程序文件，但重启旧服务失败：%w", err, restartErr)
+			}
+			return fmt.Errorf("更新失败，已恢复原程序：%w", err)
 		}
 	}
 	return os.Remove(prev)
 }
 
-func (s userService) waitForVersion(oldPID int) error {
-	deadline := time.Now().Add(12 * time.Second)
+func (s userService) waitForVersion(oldPID int, wantVersion string) error {
+	deadline := time.Now().Add(upgradeWaitTimeout)
 	for time.Now().Before(deadline) {
 		st, err := s.state()
 		if err != nil {
 			return err
 		}
 		if st.active == "failed" {
-			break
+			return errors.New("新版本服务启动失败并已退出")
 		}
-		if st.pid != oldPID {
+		if st.active == "active" && st.pid > 0 && st.pid != oldPID {
 			if c, err := s.session(st); err == nil {
-				if d, err := c.status(); err == nil && d.Version == appVersion {
-					return nil
+				if d, err := c.status(); err == nil {
+					if d.Version == wantVersion {
+						return nil
+					}
+					return fmt.Errorf("新服务版本不符（期望 %s，实际 %s）", safeText(wantVersion), safeText(d.Version))
 				}
 			}
 		}
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(upgradePollInterval)
 	}
-	return errors.New("未确认新版本启动")
+	return errors.New("等待新版本服务就绪超时")
 }

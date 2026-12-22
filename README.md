@@ -38,7 +38,7 @@
 curl -fsSL https://raw.githubusercontent.com/Phrolova0515/ai-net-gateway/main/install.sh | bash
 ```
 
-> 安装完成后在任意目录输入 `ainet` 即可打开管理菜单（查看登录状态、网络诊断、日志、更新或卸载）。无 systemd 的环境也可直接下载二进制前台运行，例如 `./ainet-linux-arm64 -mode device -control https://你的地址 -ssh`。
+> 安装完成后在任意目录输入 `ainet` 即可打开管理菜单（查看登录状态、网络诊断、日志、更新或卸载）。若原 Bash 会话的 `PATH` 尚未包含 `~/.local/bin`，重新登录后生效，当前终端也可先执行一次 `export PATH="$PATH:$HOME/.local/bin"`（或直接运行 `~/.local/share/ai-net/ainet`）。无 systemd 的环境也可直接下载二进制前台运行，例如 `./ainet-linux-arm64 -mode device -control https://你的地址 -ssh`。
 
 ### Windows / macOS 桌面端
 
@@ -84,7 +84,7 @@ ainet check <device-id> system   # 执行只读检查，支持 system | uptime |
 
 仓库内置了配套 Agent Skill：[skills/ainet-gateway/SKILL.md](skills/ainet-gateway/SKILL.md)。安装后可直接用自然语言让 Agent 列出设备并检查指定机器状态。
 
-> Agent 令牌仅支持白名单只读检查，无法修改配对、触发更新或打开 SSH 终端；管理端点击 **「人工接管」** 后会立即禁止 Agent 访问该设备。所有配对记录保存在用户配置目录的 `AI Net` 文件夹中，授权状态与最近 100 条任务记录仅存于当前会话内存。
+> Agent 令牌仅支持白名单只读检查，无法修改配对、触发更新或打开 SSH 终端。内置管理端默认允许首次只读巡检；一旦管理端点击 **「人工接管」** 或 **「撤销授权」**，Agent 将立即被阻止且无法自行恢复权限（包括短暂发现超时后），直到控制台点击 **「交还控制」** 或显式重新授权。所有配对记录保存在用户配置目录的 `AI Net` 文件夹中，授权状态与最近 100 条任务记录仅存于当前会话内存。
 
 ---
 

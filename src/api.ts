@@ -13,6 +13,7 @@ export interface Device {
   os: string
   user: string
   manual: boolean
+  revoked?: boolean
   online: boolean
   busy: boolean
   supported: boolean

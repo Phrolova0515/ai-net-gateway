@@ -79,7 +79,7 @@ func handler(g *gateway, host, owner, agent string, files http.Handler) http.Han
 			result, err = g.run(ctx, req.Device, req.Check, actor)
 		case "grant":
 			if err = g.refresh(ctx); err == nil {
-				err = g.mode(req.Device, req.Action, strings.TrimSpace(req.User))
+				err = g.modeFor(req.Device, req.Action, strings.TrimSpace(req.User), isAgent)
 			}
 		default:
 			err = g.mode(req.Device, req.Action, "")

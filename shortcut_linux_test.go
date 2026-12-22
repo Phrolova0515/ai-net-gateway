@@ -1,10 +1,19 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestCommandLifecycle(t *testing.T) {
@@ -95,5 +104,263 @@ func TestLocalUpdateRollback(t *testing.T) {
 	}
 	if b, err := os.ReadFile(s.exe); err != nil || string(b) != "new" {
 		t.Fatal(string(b), err)
+	}
+}
+
+func TestOnlineUpdateVerificationAndRollback(t *testing.T) {
+	origTimeout, origPoll, origAppVer := upgradeWaitTimeout, upgradePollInterval, appVersion
+	upgradeWaitTimeout = 150 * time.Millisecond
+	upgradePollInterval = 10 * time.Millisecond
+	appVersion = "v0.2.0"
+	defer func() {
+		upgradeWaitTimeout = origTimeout
+		upgradePollInterval = origPoll
+		appVersion = origAppVer
+	}()
+
+	type scenario struct {
+		name           string
+		failFirstStart bool
+		postRestartSt  string // "active", "failed"
+		writeInstance  bool
+		newVersion     string
+		wantErr        bool
+		wantExe        string
+	}
+	cases := []scenario{
+		{
+			name:          "success_target_version",
+			postRestartSt: "active",
+			writeInstance: true,
+			newVersion:    "v0.3.0",
+			wantErr:       false,
+			wantExe:       "new-v0.3.0-binary",
+		},
+		{
+			name:           "restart_failure",
+			failFirstStart: true,
+			postRestartSt:  "active",
+			writeInstance:  true,
+			newVersion:     "v0.3.0",
+			wantErr:        true,
+			wantExe:        "executable",
+		},
+		{
+			name:          "immediate_exit",
+			postRestartSt: "failed",
+			writeInstance: false,
+			newVersion:    "v0.3.0",
+			wantErr:       true,
+			wantExe:       "executable",
+		},
+		{
+			name:          "readiness_timeout",
+			postRestartSt: "active",
+			writeInstance: false,
+			newVersion:    "v0.3.0",
+			wantErr:       true,
+			wantExe:       "executable",
+		},
+		{
+			name:          "version_mismatch_against_target_not_menu_appVersion",
+			postRestartSt: "active",
+			writeInstance: true,
+			newVersion:    "v0.2.0", // matches menu appVersion, NOT target v0.3.0!
+			wantErr:       true,
+			wantExe:       "executable",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			var mu sync.Mutex
+			activeState := "active"
+			currentPID := 100
+			servedVersion := "v0.2.0"
+			restarts := 0
+			ownerToken := "owner-secret"
+
+			var srv *httptest.Server
+			var svc userService
+			writeInst := func(pid int) {
+				inst := instance{Addr: srv.Listener.Addr().String(), Wake: "wake", Owner: ownerToken, PID: pid}
+				if err := saveJSON(filepath.Join(svc.dir, "instance.json"), inst); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			runCmd := func(name string, args ...string) (string, error) {
+				line := name + " " + strings.Join(args, " ")
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case strings.HasPrefix(line, "loginctl show-user "):
+					return "yes", nil
+				case strings.HasPrefix(line, "systemctl --user show "):
+					return fmt.Sprintf("ActiveState=%s\nUnitFileState=enabled\nMainPID=%d", activeState, currentPID), nil
+				case strings.HasPrefix(line, "systemctl --user restart "):
+					restarts++
+					if restarts == 1 {
+						if tc.failFirstStart {
+							return "", errors.New("restart failed")
+						}
+						currentPID = 200
+						activeState = tc.postRestartSt
+						servedVersion = tc.newVersion
+						if tc.writeInstance {
+							writeInst(currentPID)
+						}
+						return "", nil
+					}
+					// Rollback restart: restore old running process serving v0.2.0.
+					currentPID = 300
+					activeState = "active"
+					servedVersion = "v0.2.0"
+					writeInst(currentPID)
+					return "", nil
+				}
+				return "", nil
+			}
+
+			var err error
+			svc, err = servicePaths(home, filepath.Join(home, ".config"), filepath.Join(home, ".config", "AI Net"), runCmd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := filepath.Join(home, "download")
+			if err := os.WriteFile(src, []byte("executable"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			p := profile{Role: "device", Name: "rm10", Control: "https://192.0.2.1:8443", SSH: true}
+			if err := svc.install(p, src); err != nil {
+				t.Fatal(err)
+			}
+			pairPath := filepath.Join(svc.dir, "pairings.json")
+			if err := os.WriteFile(pairPath, []byte(`{"id":"mgr-1"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var q edit
+				if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+					http.Error(w, "bad json", 400)
+					return
+				}
+				mu.Lock()
+				ver := servedVersion
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				switch q.Action {
+				case "status":
+					json.NewEncoder(w).Encode(setup{Version: ver})
+				case "check-update":
+					json.NewEncoder(w).Encode(updateInfo{
+						Current:    ver,
+						Latest:     "v0.3.0",
+						Available:  true,
+						CanInstall: true,
+						Selection:  "sel-030",
+						Message:    "ready",
+					})
+				case "apply-update":
+					tmp := filepath.Join(filepath.Dir(svc.exe), ".dl-tmp")
+					if err := os.WriteFile(tmp, []byte("new-v0.3.0-binary"), 0700); err != nil {
+						http.Error(w, err.Error(), 500)
+						return
+					}
+					if err := replaceExecutable(svc.exe, tmp, "linux"); err != nil {
+						http.Error(w, err.Error(), 500)
+						return
+					}
+					json.NewEncoder(w).Encode(updateInfo{Current: ver, Latest: "v0.3.0", Applied: true})
+				default:
+					http.Error(w, "unknown", 400)
+				}
+			}))
+			defer srv.Close()
+			writeInst(currentPID)
+
+			var out bytes.Buffer
+			m := consoleMenu{svc, bufio.NewScanner(strings.NewReader("1\n")), &out, src}
+			err = m.update(serviceState{active: "active", pid: 100})
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error for %s: %v", tc.name, err)
+			}
+
+			// Verify executable content matches expected (either upgraded or rolled back).
+			if b, err := os.ReadFile(svc.exe); err != nil || string(b) != tc.wantExe {
+				t.Fatalf("exe content = %q (err=%v), want %q", b, err, tc.wantExe)
+			}
+			// Verify profile and node pairing files are intact.
+			var gotProfile profile
+			if err := loadJSON(filepath.Join(svc.dir, "profile.json"), &gotProfile); err != nil || gotProfile != p {
+				t.Fatalf("profile altered: %+v %v", gotProfile, err)
+			}
+			if b, err := os.ReadFile(pairPath); err != nil || string(b) != `{"id":"mgr-1"}` {
+				t.Fatalf("pairings altered: %q %v", b, err)
+			}
+			// Verify no stray .upgrade-* directories remain.
+			entries, err := os.ReadDir(filepath.Dir(svc.exe))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".upgrade-") {
+					t.Fatalf("backup dir left behind: %s", e.Name())
+				}
+			}
+			// On rollback, verify the restored old service responds again with old version.
+			if tc.wantErr {
+				st, err := svc.state()
+				if err != nil || st.active != "active" {
+					t.Fatalf("restored service not active: %+v %v", st, err)
+				}
+				c, err := svc.session(st)
+				if err != nil {
+					t.Fatalf("restored session unavailable: %v", err)
+				}
+				d, err := c.status()
+				if err != nil || d.Version != "v0.2.0" {
+					t.Fatalf("restored service status invalid: %+v %v", d, err)
+				}
+			}
+		})
+	}
+}
+
+func TestUpgradeRestoreFailureReportsBackupPath(t *testing.T) {
+	s, sys, src := newServiceTest(t)
+	if err := s.install(profile{Role: "device", Name: "rm10"}, src); err != nil {
+		t.Fatal(err)
+	}
+	sys.deny = "--user restart"
+	var backupPath string
+	err := s.swapAndVerifyWithRestore(
+		serviceState{active: "active", pid: 42},
+		"v0.3.0",
+		func() error {
+			tmp := filepath.Join(filepath.Dir(s.exe), ".broken-new")
+			if err := os.WriteFile(tmp, []byte("broken-new"), 0700); err != nil {
+				return err
+			}
+			return os.Rename(tmp, s.exe)
+		},
+		func(from, _ string) error {
+			backupPath = from
+			return errors.New("injected restore error")
+		},
+	)
+	if err == nil {
+		t.Fatal("expected error when both restart and restore fail")
+	}
+	if backupPath == "" || !strings.Contains(err.Error(), backupPath) || !strings.Contains(err.Error(), "injected restore error") {
+		t.Fatalf("error missing backup path or restore reason: %v (backup=%q)", err, backupPath)
+	}
+	if b, err := os.ReadFile(backupPath); err != nil || string(b) != "executable" {
+		t.Fatalf("backup binary missing or corrupted at %s: %q %v", backupPath, b, err)
 	}
 }

@@ -100,6 +100,8 @@ func (a *application) stop() {
 			g.stop(id)
 		}
 		clear(g.grants)
+		clear(g.revoked)
+		clear(g.manualLocks)
 		g.mu.Unlock()
 	}
 	if a.node != nil {
