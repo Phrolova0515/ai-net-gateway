@@ -18,29 +18,30 @@ jobs:
   build-and-release:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Resolve version tag
+      - name: Validate stable release tag
         id: meta
         shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 1
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v4
         with:
-          version: 11
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: 'pnpm'
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
 
       - name: Build frontend
         run: |
@@ -53,16 +54,42 @@ jobs:
           go-version-file: go.mod
           check-latest: true
 
+      - name: Test and vet
+        run: |
+          set -euo pipefail
+          tags=ts_omit_logtail,ts_omit_netlog,ts_omit_desktop_sessions
+          go test -race -tags "$tags" ./...
+          go vet -tags "$tags" ./...
+
+      - name: Derive update verification key
+        id: signing
+        env:
+          KEY: ${{ secrets.AI_NET_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEY" ]]; then
+            echo "::warning::AI_NET_SIGNING_KEY is unset. This release only supports manual downloads."
+            exit 0
+          fi
+          node <<'JS'
+          const { createPublicKey } = require('node:crypto')
+          const key = createPublicKey(process.env.KEY)
+          if (key.asymmetricKeyType !== 'ed25519') throw new Error('Expected an Ed25519 signing key')
+          const der = key.export({format:'der', type:'spki'})
+          require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, 'public=' + der.toString('base64') + '\n')
+          JS
+
       - name: Cross-build release binaries
         shell: bash
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           REPO: ${{ github.repository }}
+          PUBLIC_KEY: ${{ steps.signing.outputs.public }}
           TAGS: ts_omit_logtail,ts_omit_netlog,ts_omit_desktop_sessions
         run: |
           set -euo pipefail
           mkdir -p bin
-          COMMON="-s -w -X main.appVersion=${TAG} -X main.releaseRepo=${REPO}"
+          COMMON="-s -w -X main.appVersion=${TAG} -X main.releaseRepo=${REPO} -X main.releasePublicKey=${PUBLIC_KEY}"
 
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -tags "$TAGS" -ldflags "-H=windowsgui $COMMON" -o bin/ainet.exe .
           CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -tags "$TAGS" -ldflags "$COMMON" -o bin/ainet-macos-arm64 .
@@ -77,6 +104,26 @@ jobs:
           )
           cat bin/SHA256SUMS.txt
 
+      - name: Sign checksums for the selected repository and tag
+        if: steps.signing.outputs.public != ''
+        env:
+          KEY: ${{ secrets.AI_NET_SIGNING_KEY }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PUBLIC_KEY: ${{ steps.signing.outputs.public }}
+        run: |
+          set -euo pipefail
+          node <<'JS'
+          const { sign, verify, createPublicKey } = require('node:crypto')
+          const fs = require('node:fs')
+          const { GITHUB_REPOSITORY, TAG, KEY, PUBLIC_KEY } = process.env
+          const key = createPublicKey({key:Buffer.from(PUBLIC_KEY,'base64'), format:'der', type:'spki'})
+          const file = 'bin/SHA256SUMS.txt'
+          const data = Buffer.concat([Buffer.from(GITHUB_REPOSITORY+'\n'+TAG+'\n'), fs.readFileSync(file)])
+          const signature = sign(null, data, KEY)
+          if (!verify(null, data, key, signature)) throw new Error('Signature verification failed')
+          fs.writeFileSync(file+'.sig', signature)
+          JS
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -88,4 +135,4 @@ jobs:
             bin/ainet-linux-amd64
             bin/ainet-linux-arm64
             bin/AI-Net-macOS-arm64.zip
-            bin/SHA256SUMS.txt
+            bin/SHA256SUMS.txt*

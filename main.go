@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -61,7 +62,6 @@ func focus(path string) error {
 }
 
 func main() {
-	cleanupOldBinary()
 	// Use only the network chosen in AI Net, never another CLI's unattended login.
 	for _, key := range []string{"TS_CONTROL_URL", "TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE"} {
 		os.Unsetenv(key)
@@ -163,6 +163,13 @@ func launch(dir, path string, p profile, headless, agents bool) error {
 	}
 	defer os.Remove(path)
 	initialNotice, initialNode := a.notice, a.node
+	if runtime.GOOS == "windows" && initialNotice == "" {
+		if exe, err := executablePath(); err == nil {
+			if _, err := os.Lstat(exe + ".ainet-rollback"); err == nil {
+				a.onReady = sync.OnceFunc(func() { cleanupRollback(exe) })
+			}
+		}
+	}
 	go server.Serve(ln)
 	defer func() {
 		server.Close()
@@ -173,6 +180,9 @@ func launch(dir, path string, p profile, headless, agents bool) error {
 	address := "http://" + a.addr + "/#" + a.owner
 	if headless {
 		fmt.Println("AI Net · 私人管理链接", address)
+		if a.onReady != nil {
+			a.onReady()
+		}
 		ctx, done := signal.NotifyContext(context.Background(), shutdownSignals()...)
 		defer done()
 		if initialNotice != "" {

@@ -3,8 +3,11 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,15 +18,17 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/mod/semver"
 )
 
 var (
-	appVersion  = "dev"
-	releaseRepo = "Phrolova0515/ai-net-gateway"
-	releaseAPI  = "https://api.github.com"
+	appVersion       = "dev"
+	releaseRepo      = "Phrolova0515/ai-net-gateway"
+	releaseAPI       = "https://api.github.com"
+	releasePublicKey string
 )
 
 type updateInfo struct {
@@ -37,26 +42,35 @@ type updateInfo struct {
 	PublishedAt string `json:"publishedAt,omitempty"`
 	Message     string `json:"message,omitempty"`
 	Applied     bool   `json:"applied,omitempty"`
+	Selection   string `json:"selection,omitempty"`
+
+	binaryURL, checksumsURL, signatureURL string
+}
+
+type releaseAsset struct {
+	ID                 int64  `json:"id"`
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+	Digest             string `json:"digest"`
+	Size               int64  `json:"size"`
 }
 
 type githubRelease struct {
-	TagName     string `json:"tag_name"`
-	HTMLURL     string `json:"html_url"`
-	Body        string `json:"body"`
-	PublishedAt string `json:"published_at"`
-	Draft       bool   `json:"draft"`
-	Prerelease  bool   `json:"prerelease"`
-	Assets      []struct {
-		Name               string `json:"name"`
-		BrowserDownloadURL string `json:"browser_download_url"`
-		Size               int64  `json:"size"`
-	} `json:"assets"`
+	ID          int64          `json:"id"`
+	TagName     string         `json:"tag_name"`
+	HTMLURL     string         `json:"html_url"`
+	Body        string         `json:"body"`
+	PublishedAt string         `json:"published_at"`
+	Draft       bool           `json:"draft"`
+	Prerelease  bool           `json:"prerelease"`
+	Assets      []releaseAsset `json:"assets"`
 }
 
 const (
-	checksumAssetName = "SHA256SUMS.txt"
-	maxChecksumBytes  = 64 << 10
-	maxBinaryBytes    = 128 << 20
+	checksumAssetName  = "SHA256SUMS.txt"
+	signatureAssetName = checksumAssetName + ".sig"
+	maxChecksumBytes   = 64 << 10
+	maxBinaryBytes     = 128 << 20
 )
 
 func releaseAssetName(goos, goarch string) string {
@@ -111,68 +125,27 @@ func updateHTTPClient(timeout time.Duration, checkHost func(string) bool) *http.
 	}
 }
 
-type semver struct {
-	nums [3]int
-	pre  string
-	ok   bool
-}
-
-func parseSemver(v string) semver {
-	v = strings.TrimSpace(strings.TrimPrefix(v, "v"))
-	if v == "" {
-		return semver{}
-	}
-	if i := strings.IndexByte(v, '+'); i >= 0 {
-		v = v[:i]
-	}
-	var pre string
-	if i := strings.IndexByte(v, '-'); i >= 0 {
-		pre = v[i+1:]
-		v = v[:i]
-	}
-	parts := strings.Split(v, ".")
-	if len(parts) < 2 || len(parts) > 3 {
-		return semver{}
-	}
-	var out semver
-	for i := range parts {
-		n, err := strconv.Atoi(parts[i])
-		if err != nil || n < 0 {
-			return semver{}
-		}
-		out.nums[i] = n
-	}
-	out.pre = pre
-	out.ok = true
-	return out
-}
-
-// isNewerVersion returns true when latest is strictly newer than current.
 func isNewerVersion(current, latest string) bool {
-	if strings.TrimSpace(latest) == "" {
+	if !semver.IsValid(latest) || semver.Canonical(latest) != latest {
 		return false
 	}
-	cur := parseSemver(current)
-	lat := parseSemver(latest)
-	if !lat.ok {
-		return strings.TrimSpace(current) != strings.TrimSpace(latest)
-	}
-	if !cur.ok {
-		// Development or custom builds can always see a formal release as available.
-		return true
-	}
-	for i := range 3 {
-		if lat.nums[i] != cur.nums[i] {
-			return lat.nums[i] > cur.nums[i]
-		}
-	}
-	if cur.pre != "" && lat.pre == "" {
-		return true
-	}
-	if cur.pre == "" && lat.pre != "" {
+	if semver.Prerelease(latest) != "" && semver.Prerelease(current) == "" {
 		return false
 	}
-	return lat.pre > cur.pre
+	return current == "dev" || (semver.IsValid(current) && semver.Compare(latest, current) > 0)
+}
+
+func trustedKey(encoded string) ed25519.PublicKey {
+	der, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil
+	}
+	k, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return nil
+	}
+	pub, _ := k.(ed25519.PublicKey)
+	return pub
 }
 
 func parseChecksum(data []byte, asset string) (string, error) {
@@ -234,57 +207,62 @@ func fetchLatestRelease(ctx context.Context, apiBase, repo string, checkHost fun
 	return rel, nil
 }
 
-func buildUpdateInfo(rel githubRelease, current, repo, goos, goarch string) (updateInfo, string, string) {
-	assetName := releaseAssetName(goos, goarch)
-	var binURL, sumURL string
+func buildUpdateInfo(rel githubRelease, current, repo, goos, goarch string, key ed25519.PublicKey) updateInfo {
+	name := releaseAssetName(goos, goarch)
+	byName := make(map[string]releaseAsset)
 	for _, a := range rel.Assets {
-		switch a.Name {
-		case assetName:
-			binURL = a.BrowserDownloadURL
-		case checksumAssetName:
-			sumURL = a.BrowserDownloadURL
-		}
+		byName[a.Name] = a
 	}
+	bin, sum, sig := byName[name], byName[checksumAssetName], byName[signatureAssetName]
 	notes := strings.TrimSpace(rel.Body)
 	if len(notes) > 2000 {
-		notes = notes[:2000] + "\n…"
+		notes = strings.ToValidUTF8(notes[:2000], "") + "\n…"
 	}
-	htmlURL := rel.HTMLURL
-	if !allowedRepoHTMLURL(htmlURL, repo) {
-		htmlURL = "https://github.com/" + repo + "/releases"
+	page := rel.HTMLURL
+	if !allowedRepoHTMLURL(page, repo) {
+		page = "https://github.com/" + repo + "/releases"
 	}
-	avail := isNewerVersion(current, rel.TagName)
-	canInstall := avail && assetName != "" && binURL != "" && sumURL != ""
-	msg := "当前已是最新版本。"
-	if avail {
-		if canInstall {
-			msg = "发现新版本，已提供 SHA-256 校验文件，可直接下载更新。"
-		} else if assetName == "" {
-			msg = "发现新版本，当前系统暂不支持自动替换，请前往 GitHub 下载。"
-		} else {
-			msg = "发现新版本，但发布包缺少对应平台产物或 SHA256SUMS.txt，请前往 GitHub 手动下载。"
-		}
+	info := updateInfo{
+		Current: current, Latest: rel.TagName, Asset: name, Notes: notes, PublishedAt: rel.PublishedAt, ReleaseURL: page,
+		Available: !rel.Draft && !rel.Prerelease && isNewerVersion(current, rel.TagName),
+		binaryURL: bin.BrowserDownloadURL, checksumsURL: sum.BrowserDownloadURL, signatureURL: sig.BrowserDownloadURL,
 	}
-	return updateInfo{
-		Current:     current,
-		Latest:      rel.TagName,
-		Available:   avail,
-		CanInstall:  canInstall,
-		ReleaseURL:  htmlURL,
-		Notes:       notes,
-		Asset:       assetName,
-		PublishedAt: rel.PublishedAt,
-		Message:     msg,
-	}, binURL, sumURL
+	switch {
+	case !info.Available:
+		info.Message = "没有可安装的新版。"
+	case name == "" || info.binaryURL == "" || info.checksumsURL == "":
+		info.Message = "缺少适用的安装包或校验文件，请前往 GitHub 手动下载。"
+	case len(key) != ed25519.PublicKeySize || info.signatureURL == "":
+		info.Message = "缺少可信发布公钥或签名，请前往 GitHub 手动下载。"
+	default:
+		// Pin the exact release and asset revisions displayed by the console.
+		data, _ := json.Marshal([]any{repo, rel.ID, rel.TagName, bin, sum, sig})
+		info.Selection = fmt.Sprintf("%x", sha256.Sum256(data))
+		info.CanInstall = true
+		info.Message = "安装前将验证发布签名和安装包的 SHA-256 校验值。"
+	}
+	return info
 }
 
-func checkUpdate(ctx context.Context) (updateInfo, error) {
-	rel, err := fetchLatestRelease(ctx, releaseAPI, releaseRepo, allowedReleaseURL)
+type updater struct {
+	api, repo, current, osName, arch string
+	publicKey                        ed25519.PublicKey
+	checkHost                        func(string) bool
+}
+
+func releaseUpdater() updater {
+	return updater{releaseAPI, releaseRepo, appVersion, runtime.GOOS, runtime.GOARCH, trustedKey(releasePublicKey), allowedReleaseURL}
+}
+
+func (u updater) check(ctx context.Context) (updateInfo, error) {
+	rel, err := fetchLatestRelease(ctx, u.api, u.repo, u.checkHost)
 	if err != nil {
-		return updateInfo{Current: appVersion}, err
+		return updateInfo{Current: u.current}, err
 	}
-	info, _, _ := buildUpdateInfo(rel, appVersion, releaseRepo, runtime.GOOS, runtime.GOARCH)
-	return info, nil
+	if rel.Draft || rel.Prerelease || semver.Canonical(rel.TagName) != rel.TagName || semver.Prerelease(rel.TagName) != "" {
+		return updateInfo{}, errors.New("发布标签不是正式版本，请前往 GitHub 检查")
+	}
+	return buildUpdateInfo(rel, u.current, u.repo, u.osName, u.arch, u.publicKey), nil
 }
 
 func downloadBytes(ctx context.Context, rawURL string, limit int64, checkHost func(string) bool) ([]byte, error) {
@@ -367,83 +345,62 @@ func downloadVerifiedBinary(ctx context.Context, rawURL, expectedSHA256, targetD
 	return tmpPath, nil
 }
 
-func replaceExecutable(exePath, tmpPath, goos string) error {
-	if goos == "windows" {
-		oldPath := exePath + ".old"
-		_ = os.Remove(oldPath)
-		if err := os.Rename(exePath, oldPath); err != nil {
-			return fmt.Errorf("无法替换当前程序文件：%w", err)
-		}
-		if err := os.Rename(tmpPath, exePath); err != nil {
-			_ = os.Rename(oldPath, exePath)
-			return fmt.Errorf("写入新版本失败，已恢复原文件：%w", err)
-		}
-		return nil
-	}
-	if err := os.Rename(tmpPath, exePath); err != nil {
-		return fmt.Errorf("无法替换当前程序文件：%w", err)
-	}
-	return nil
-}
-
-func applyUpdate(ctx context.Context) (updateInfo, error) {
-	return applyUpdateWith(ctx, releaseAPI, releaseRepo, appVersion, runtime.GOOS, runtime.GOARCH, allowedReleaseURL, "")
-}
-
-func applyUpdateWith(ctx context.Context, apiBase, repo, current, goos, goarch string, checkHost func(string) bool, overrideExe string) (updateInfo, error) {
-	rel, err := fetchLatestRelease(ctx, apiBase, repo, checkHost)
+func executablePath() (string, error) {
+	p, err := os.Executable()
 	if err != nil {
-		return updateInfo{Current: current}, err
+		return "", err
 	}
-	info, binURL, sumURL := buildUpdateInfo(rel, current, repo, goos, goarch)
-	if !info.Available {
-		return info, nil
+	return filepath.EvalSymlinks(p)
+}
+
+func (u updater) apply(ctx context.Context, selection, exePath string) (updateInfo, error) {
+	if selection == "" {
+		return updateInfo{}, errors.New("请先检查并确认更新版本")
 	}
-	if !info.CanInstall {
-		return info, errors.New(info.Message)
+	info, err := u.check(ctx)
+	if err != nil {
+		return info, err
 	}
-	exePath := overrideExe
+	if !info.CanInstall || info.Selection != selection {
+		return info, errors.New("发布版本或文件已变化，请重新检查后再确认安装")
+	}
 	if exePath == "" {
-		p, err := os.Executable()
+		exePath, err = executablePath()
 		if err != nil {
 			return info, err
 		}
-		if resolved, err := filepath.EvalSymlinks(p); err == nil {
-			p = resolved
-		}
-		exePath = p
 	}
-	sumData, err := downloadBytes(ctx, sumURL, maxChecksumBytes, checkHost)
+	sums, err := downloadBytes(ctx, info.checksumsURL, maxChecksumBytes, u.checkHost)
 	if err != nil {
 		return info, fmt.Errorf("获取 SHA-256 校验文件失败：%w", err)
 	}
-	expectedSum, err := parseChecksum(sumData, info.Asset)
+	sig, err := downloadBytes(ctx, info.signatureURL, ed25519.SignatureSize, u.checkHost)
+	if err != nil {
+		return info, fmt.Errorf("获取发布签名失败：%w", err)
+	}
+	signed := append([]byte(u.repo+"\n"+info.Latest+"\n"), sums...)
+	if !ed25519.Verify(u.publicKey, signed, sig) {
+		return info, errors.New("发布签名无效，已中止安装")
+	}
+	expected, err := parseChecksum(sums, info.Asset)
 	if err != nil {
 		return info, err
 	}
-	tmpPath, err := downloadVerifiedBinary(ctx, binURL, expectedSum, filepath.Dir(exePath), checkHost)
+	tmp, err := downloadVerifiedBinary(ctx, info.binaryURL, expected, filepath.Dir(exePath), u.checkHost)
 	if err != nil {
 		return info, err
 	}
-	if err := replaceExecutable(exePath, tmpPath, goos); err != nil {
-		_ = os.Remove(tmpPath)
+	defer os.Remove(tmp)
+	if err := ctx.Err(); err != nil {
+		return info, err
+	}
+	if err := replaceExecutable(exePath, tmp, u.osName); err != nil {
 		return info, err
 	}
 	info.Applied = true
+	info.Available = false
+	info.CanInstall = false
+	info.Selection = ""
 	info.Message = fmt.Sprintf("已校验并安装 %s，请退出后重新打开 AI Net 使用新版本。", info.Latest)
 	return info, nil
-}
-
-func cleanupOldBinary() {
-	if runtime.GOOS != "windows" {
-		return
-	}
-	exePath, err := os.Executable()
-	if err != nil {
-		return
-	}
-	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
-		exePath = resolved
-	}
-	_ = os.Remove(exePath + ".old")
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import {
   Network,
   MonitorCog,
@@ -38,6 +38,7 @@ type Setup = {
   message: string
   defaultName: string
   version?: string
+  confirmStartup?: boolean
   repo?: string
   paired: Device[]
   code?: string
@@ -61,6 +62,13 @@ const updateInfo = ref<UpdateInfo>()
 const checkingUpdate = ref(false)
 const applyingUpdate = ref(false)
 const updateError = ref('')
+const updateLabel = computed(() =>
+  updateInfo.value?.applied
+    ? '等待重启'
+    : updateInfo.value?.available
+      ? '发现更新'
+      : data.value?.version || '检查更新',
+)
 const status = computed(() => data.value?.stage === 'Running')
 const hasConsole = computed(
   () =>
@@ -76,6 +84,7 @@ const roles = {
   '': '选择模式',
 }
 let revision = 0
+let confirmedStartup = false
 let polling = false
 async function update(action = 'status', args: object = {}) {
   const passive = action === 'status'
@@ -109,6 +118,11 @@ async function update(action = 'status', args: object = {}) {
       pairModal.value?.close()
     }
     data.value = next
+    if (next.confirmStartup && !confirmedStartup) {
+      await nextTick()
+      await post('/setup', { action: 'ready' })
+      confirmedStartup = true
+    }
     if (error.value.startsWith('无法连接')) error.value = ''
   } catch (e) {
     if (rev === revision)
@@ -162,7 +176,7 @@ function cancelInvite() {
   }
 }
 async function checkForUpdate(silent = false) {
-  if (checkingUpdate.value || applyingUpdate.value) return
+  if (checkingUpdate.value || applyingUpdate.value || updateInfo.value?.applied) return
   checkingUpdate.value = true
   if (!silent) updateError.value = ''
   try {
@@ -184,11 +198,12 @@ function openUpdateSheet() {
   }
 }
 async function installUpdate() {
-  if (applyingUpdate.value) return
+  const selection = updateInfo.value?.selection
+  if (!selection || applyingUpdate.value || checkingUpdate.value || updateInfo.value?.applied) return
   applyingUpdate.value = true
   updateError.value = ''
   try {
-    updateInfo.value = await post<UpdateInfo>('/setup', { action: 'apply-update' })
+    updateInfo.value = await post<UpdateInfo>('/setup', { action: 'apply-update', selection })
   } catch (e) {
     updateError.value =
       e instanceof TypeError ? '下载中断，请检查网络或手动前往 GitHub 更新。' : (e as Error).message
@@ -225,7 +240,7 @@ onUnmounted(() => clearInterval(timer))
     @forget="forget"
   >
     <button class="update-trigger" :class="{ hasNew: updateInfo?.available }" @click="openUpdateSheet">
-      <Download />{{ updateInfo?.available ? '发现更新' : data?.version || '更新' }}<i v-if="updateInfo?.available" />
+      <Download />{{ updateLabel }}<i v-if="updateInfo?.available" />
     </button>
     <button class="mode-settings" @click="settings"><Settings2 />切换模式</button>
     <template #pair v-if="data?.role === 'manager'"
@@ -240,9 +255,12 @@ onUnmounted(() => clearInterval(timer))
         <span><Network /></span>AI Net
       </div>
       <div class="tools">
-        <button class="update-trigger" :class="{ hasNew: updateInfo?.available }" @click="openUpdateSheet">
-          <Download />{{ updateInfo?.available ? '发现更新' : data?.version || '检查更新'
-          }}<i v-if="updateInfo?.available" />
+        <button
+          class="update-trigger"
+          :class="{ hasNew: updateInfo?.available }"
+          @click="openUpdateSheet"
+        >
+          <Download />{{ updateLabel }}<i v-if="updateInfo?.available" />
         </button>
         <button v-if="editing" @click="back"><ArrowLeft />返回{{ roles[data!.role] }}</button>
         <button v-else-if="data?.role" @click="settings"><Settings2 />切换模式</button>
@@ -382,7 +400,10 @@ onUnmounted(() => clearInterval(timer))
       <span class="glyph"><Sparkles /></span>
       <div>
         <h2>软件更新</h2>
-        <small>{{ data?.repo || 'GitHub Releases' }} · 当前 {{ data?.version || updateInfo?.current || 'dev' }}</small>
+        <small
+          >{{ data?.repo || 'GitHub Releases' }} · 当前
+          {{ data?.version || updateInfo?.current || 'dev' }}</small
+        >
       </div>
       <button aria-label="关闭" @click="updateModal?.close()"><X /></button>
     </div>
@@ -431,7 +452,12 @@ onUnmounted(() => clearInterval(timer))
           applyingUpdate ? '正在下载并校验…' : '立即下载更新'
         }}
       </button>
-      <button class="outline" :disabled="checkingUpdate || applyingUpdate" @click="checkForUpdate(false)">
+      <button
+        v-if="!updateInfo?.applied"
+        class="outline"
+        :disabled="checkingUpdate || applyingUpdate"
+        @click="checkForUpdate(false)"
+      >
         <RefreshCw :class="{ spin: checkingUpdate }" />重新检查
       </button>
       <button class="outline" @click="openReleasePage"><ExternalLink />GitHub</button>

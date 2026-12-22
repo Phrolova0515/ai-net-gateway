@@ -26,24 +26,28 @@ type application struct {
 	gateway                          *gateway
 	notice                           string
 	updating                         atomic.Bool
+	installed                        atomic.Pointer[updateInfo]
+	onReady                          func()
 	wake                             chan struct{}
 	quit                             chan struct{}
 }
 type setup struct {
 	profile
 	networkInfo
-	DefaultName string   `json:"defaultName"`
-	Version     string   `json:"version"`
-	Repo        string   `json:"repo"`
-	Paired      []Device `json:"paired"`
-	Code        string   `json:"code,omitempty"`
+	DefaultName    string   `json:"defaultName"`
+	Version        string   `json:"version"`
+	Repo           string   `json:"repo"`
+	ConfirmStartup bool     `json:"confirmStartup,omitempty"`
+	Paired         []Device `json:"paired"`
+	Code           string   `json:"code,omitempty"`
 }
 type edit struct {
 	profile
-	Action string `json:"action"`
-	Code   string `json:"code"`
-	ID     string `json:"id"`
-	URL    string `json:"url"`
+	Action    string `json:"action"`
+	Code      string `json:"code"`
+	ID        string `json:"id"`
+	URL       string `json:"url"`
+	Selection string `json:"selection"`
 }
 
 var invalidName = regexp.MustCompile("[^a-z0-9-]+")
@@ -148,6 +152,7 @@ func (a *application) selectMode(p profile) error {
 }
 func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 	result := setup{DefaultName: defaultName(), Version: appVersion, Repo: releaseRepo, Paired: []Device{}}
+	result.ConfirmStartup = q.Action == "status" && a.onReady != nil
 	if q.Action == "choose" {
 		if err := a.selectMode(q.profile); err != nil {
 			return result, err
@@ -235,6 +240,13 @@ func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "请求无效", 400)
 			return
 		}
+		if q.Action == "ready" {
+			if a.onReady != nil && !a.updating.Load() && a.installed.Load() == nil {
+				a.onReady()
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if q.Action == "quit" {
 			notifyUI(a.quit)
 			w.WriteHeader(204)
@@ -257,9 +269,14 @@ func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if q.Action == "check-update" {
+			if installed := a.installed.Load(); installed != nil {
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(installed)
+				return
+			}
 			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 			defer cancel()
-			info, err := checkUpdate(ctx)
+			info, err := releaseUpdater().check(ctx)
 			if err != nil {
 				http.Error(w, err.Error(), 409)
 				return
@@ -286,14 +303,19 @@ func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			defer a.updating.Store(false)
+			if a.installed.Load() != nil {
+				http.Error(w, "更新已安装，请重启 AI Net", 409)
+				return
+			}
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(3 * time.Minute))
 			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 			defer cancel()
-			info, err := applyUpdate(ctx)
+			info, err := releaseUpdater().apply(ctx, q.Selection, "")
 			if err != nil {
 				http.Error(w, err.Error(), 409)
 				return
 			}
+			a.installed.Store(&info)
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(info)
 			return

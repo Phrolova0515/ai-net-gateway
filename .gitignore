@@ -11,6 +11,8 @@
 *.pem
 *.p12
 *.pfx
+*.ainet-rollback/
+.ainet-update-*
 .DS_Store
 Thumbs.db
 

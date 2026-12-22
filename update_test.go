@@ -1,7 +1,11 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -9,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -24,6 +29,10 @@ func TestVersionCompare(t *testing.T) {
 		{"v1.0.0-rc.1", "v1.0.0", true},
 		{"v1.0.0", "v1.0.0-rc.1", false},
 		{"dev", "v0.1.0", true},
+		{"v1.0.0", "v1.1.0-beta.1", false},
+		{"v1.0.0", "v-next", false},
+		{"v1.1.0-rc.9", "v1.1.0-rc.10", true},
+		{"v1.0.0", "v2", false},
 		{"v0.1.0", "", false},
 	}
 	for _, tc := range cases {
@@ -75,66 +84,197 @@ func TestParseChecksum(t *testing.T) {
 }
 
 func TestApplyUpdateVerifiedAndTampered(t *testing.T) {
-	newPayload := []byte("ainet-v0.2.0-binary-fixture")
-	sum := sha256.Sum256(newPayload)
-	goodChecksum := hex.EncodeToString(sum[:]) + "  ainet-linux-amd64\n"
-	badChecksum := strings.Repeat("0", 64) + "  ainet-linux-amd64\n"
-	serveBad := false
-
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const asset = "ainet-linux-amd64"
+	payload := []byte("ainet-v0.2.0-binary-fixture")
+	sum := sha256.Sum256(payload)
+	good := hex.EncodeToString(sum[:]) + "  " + asset + "\n"
+	var scenario atomic.Value
+	scenario.Store("valid")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mode := scenario.Load().(string)
+		base := "http://" + r.Host + "/"
+		sums := good
+		if mode == "bad hash" {
+			sums = strings.Repeat("0", 64) + "  " + asset + "\n"
+		}
 		switch r.URL.Path {
 		case "/repos/owner/repo/releases/latest":
-			rel := githubRelease{
-				TagName: "v0.2.0",
-				HTMLURL: "https://github.com/owner/repo/releases/tag/v0.2.0",
-				Body:    "Bug fixes",
-			}
-			rel.Assets = []struct {
-				Name               string `json:"name"`
-				BrowserDownloadURL string `json:"browser_download_url"`
-				Size               int64  `json:"size"`
-			}{
-				{Name: "ainet-linux-amd64", BrowserDownloadURL: srv.URL + "/download/ainet-linux-amd64", Size: int64(len(newPayload))},
-				{Name: checksumAssetName, BrowserDownloadURL: srv.URL + "/download/SHA256SUMS.txt", Size: int64(len(goodChecksum))},
+			rel := githubRelease{TagName: "v0.2.0", Assets: []releaseAsset{
+				{ID: 1, Name: asset, BrowserDownloadURL: base + asset},
+				{ID: 2, Name: checksumAssetName, BrowserDownloadURL: base + checksumAssetName},
+				{ID: 3, Name: signatureAssetName, BrowserDownloadURL: base + signatureAssetName},
+			}}
+			switch mode {
+			case "new tag":
+				rel.TagName = "v0.3.0"
+			case "new asset":
+				rel.Assets[0].ID++
+			case "unsigned":
+				rel.Assets = rel.Assets[:2]
+			case "preview":
+				rel.Prerelease = true
 			}
 			json.NewEncoder(w).Encode(rel)
-		case "/download/ainet-linux-amd64":
-			w.Write(newPayload)
-		case "/download/SHA256SUMS.txt":
-			if serveBad {
-				w.Write([]byte(badChecksum))
-			} else {
-				w.Write([]byte(goodChecksum))
+		case "/" + asset:
+			w.Write(payload)
+		case "/" + checksumAssetName:
+			w.Write([]byte(sums))
+		case "/" + signatureAssetName:
+			signed := "owner/repo\nv0.2.0\n" + sums
+			if mode == "bad signature" {
+				signed += "modified"
 			}
+			w.Write(ed25519.Sign(priv, []byte(signed)))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
-
-	dir := t.TempDir()
-	exe := filepath.Join(dir, "ainet-linux-amd64")
+	u := updater{api: srv.URL, repo: "owner/repo", current: "v0.1.0", osName: "linux", arch: "amd64"}
+	ctx := t.Context()
+	if info, err := u.check(ctx); err != nil || info.CanInstall || !info.Available {
+		t.Fatal("missing key must require manual update", info, err)
+	}
+	u.publicKey = trustedKey(base64.StdEncoding.EncodeToString(der))
+	info, err := u.check(ctx)
+	if err != nil || !info.CanInstall || info.Selection == "" {
+		t.Fatal(info, err)
+	}
+	exe := filepath.Join(t.TempDir(), asset)
 	if err := os.WriteFile(exe, []byte("old-binary"), 0755); err != nil {
 		t.Fatal(err)
 	}
+	for _, mode := range []string{"bad hash", "bad signature", "new tag", "new asset", "unsigned", "preview"} {
+		scenario.Store(mode)
+		if _, err := u.apply(ctx, info.Selection, exe); err == nil {
+			t.Fatalf("accepted %s", mode)
+		}
+		if data, err := os.ReadFile(exe); err != nil || string(data) != "old-binary" {
+			t.Fatal("installed invalid release", mode, err)
+		}
+	}
+	scenario.Store("valid")
+	result, err := u.apply(ctx, info.Selection, exe)
+	if err != nil || !result.Applied || result.CanInstall || result.Available || result.Latest != "v0.2.0" {
+		t.Fatal(result, err)
+	}
+	if data, err := os.ReadFile(exe); err != nil || string(data) != string(payload) {
+		t.Fatal("wrong binary", err)
+	}
+}
 
-	// Tampered checksum must fail and keep original binary intact.
-	serveBad = true
-	if _, err := applyUpdateWith(t.Context(), srv.URL, "owner/repo", "v0.1.0", "linux", "amd64", nil, exe); err == nil {
-		t.Fatal("tampered binary should fail SHA-256 verification")
+func TestWindowsBackupOwnership(t *testing.T) {
+	dir := t.TempDir()
+	exe, tmp := filepath.Join(dir, "app.exe"), filepath.Join(dir, "download")
+	backup := filepath.Join(exe+".ainet-rollback", "previous.exe")
+	write := func(p, s string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if data, _ := os.ReadFile(exe); string(data) != "old-binary" {
-		t.Fatalf("original binary modified on bad checksum: %q", string(data))
+	check := func(p, s string) {
+		t.Helper()
+		if b, err := os.ReadFile(p); err != nil || string(b) != s {
+			t.Fatal(p, err)
+		}
 	}
+	write(exe, "before")
+	write(exe+".old", "independent")
+	write(tmp, "after")
+	if err := replaceExecutable(exe, tmp, "windows"); err != nil {
+		t.Fatal(err)
+	}
+	check(exe, "after")
+	check(backup, "before")
+	write(backup, "changed")
+	cleanupRollback(exe)
+	check(backup, "changed")
+	write(backup, "before")
+	write(exe, "different")
+	cleanupRollback(exe)
+	check(backup, "before")
+	write(exe, "after")
+	cleanupRollback(exe)
+	if _, err := os.Stat(backup); !os.IsNotExist(err) {
+		t.Fatal("backup not retired", err)
+	}
+	check(exe+".old", "independent")
+}
 
-	// Valid checksum must replace executable atomically.
-	serveBad = false
-	info, err := applyUpdateWith(t.Context(), srv.URL, "owner/repo", "v0.1.0", "linux", "amd64", nil, exe)
-	if err != nil || !info.Applied || info.Latest != "v0.2.0" {
-		t.Fatalf("update failed: %+v, err=%v", info, err)
+func TestFailedInstallation(t *testing.T) {
+	for _, failRestore := range []bool{false, true} {
+		dir := t.TempDir()
+		exe, tmp := filepath.Join(dir, "app.exe"), filepath.Join(dir, "download")
+		backup := filepath.Join(exe+".ainet-rollback", "previous.exe")
+		for path, data := range map[string]string{exe: "original", tmp: "replacement"} {
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := replaceWindows(exe, tmp, func(from, to string) error {
+			if from == tmp || (from == backup && failRestore) {
+				return os.ErrPermission
+			}
+			return os.Rename(from, to)
+		})
+		if err == nil {
+			t.Fatal("simulated failure not reported")
+		}
+		where := exe
+		if failRestore {
+			where = backup
+			if !strings.Contains(err.Error(), backup) {
+				t.Fatal("no recovery path", err)
+			}
+		}
+		if data, err := os.ReadFile(where); err != nil || string(data) != "original" {
+			t.Fatal("lost original", err)
+		}
 	}
-	if data, _ := os.ReadFile(exe); string(data) != string(newPayload) {
-		t.Fatalf("updated binary mismatch: %q", string(data))
+}
+
+func TestStartupConfirmation(t *testing.T) {
+	ready := false
+	a := application{addr: host, owner: "test", onReady: func() { ready = true }}
+	send := func(key, action string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "http://"+host+"/setup", strings.NewReader(`{"action":"`+action+`"}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+key)
+		a.ServeHTTP(w, r)
+		return w
+	}
+	if w := send("test", "status"); ready || !strings.Contains(w.Body.String(), `"confirmStartup":true`) {
+		t.Fatal(w.Body.String())
+	}
+	if w := send("wrong", "ready"); w.Code != 401 || ready {
+		t.Fatal("accepted unauthenticated confirmation")
+	}
+	if w := send("test", "ready"); w.Code != 204 || !ready {
+		t.Fatal("confirmation failed")
+	}
+}
+
+func TestPendingRestart(t *testing.T) {
+	a := application{addr: host, owner: "test"}
+	a.installed.Store(&updateInfo{Applied: true, Latest: "v1.0.1"})
+	for action, want := range map[string]int{"check-update": 200, "apply-update": 409} {
+		r := httptest.NewRequest("POST", "http://"+host+"/setup", strings.NewReader(`{"action":"`+action+`"}`))
+		r.Header.Set("Authorization", "Bearer test")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, r)
+		if w.Code != want || (want == 200 && !strings.Contains(w.Body.String(), `"applied":true`)) {
+			t.Fatal(w.Code, w.Body.String())
+		}
 	}
 }

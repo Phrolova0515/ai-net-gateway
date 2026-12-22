@@ -44,6 +44,7 @@ export interface State {
   warning: string
 }
 export interface UpdateInfo {
+  selection?: string
   current: string
   latest?: string
   available: boolean
