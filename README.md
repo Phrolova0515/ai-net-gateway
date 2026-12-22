@@ -82,4 +82,4 @@ ainet check <device-id> system   # 支持 system | uptime | disk
 
 ## 许可证
 
-本项目采用 **MIT-NC（非商业使用许可）**，详见 [LICENSE](LICENSE)。个人学习、研究与非商业用途免费开放；商业使用需先获得作者书面授权。
+本项目采用 **MIT-NC（MIT No-Claude 许可）**，详见 [LICENSE](LICENSE)。遵循 MIT 条款自由使用，但明确排除 Anthropic 与 Claude 相关模型及工具使用本项目代码。
