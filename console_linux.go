@@ -163,13 +163,25 @@ func (m *consoleMenu) diagnose(st serviceState, p profile) error {
 	return nil
 }
 
+var linuxUpdater = releaseUpdater
+
 func (m *consoleMenu) update(st serviceState) error {
 	c, err := m.service.session(st)
 	if err != nil {
 		return err
 	}
-	var info updateInfo
-	if err = c.post(edit{Action: "check-update", Managed: true}, &info); err != nil {
+	d, err := c.status()
+	if err != nil {
+		return err
+	}
+	u := linuxUpdater()
+	if d.Version != "" {
+		u.current = d.Version
+	}
+	checkCtx, cancelCheck := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancelCheck()
+	info, err := u.check(checkCtx)
+	if err != nil {
 		return err
 	}
 	fmt.Fprintf(m.out, "服务版本 %s · 最新版本 %s\n%s\n", safeText(info.Current), safeText(info.Latest), safeText(info.Message))
@@ -181,8 +193,10 @@ func (m *consoleMenu) update(st serviceState) error {
 		return err
 	}
 	return m.service.swapAndVerify(st, info.Current, info.Latest, func() error {
-		var installed updateInfo
-		if err := c.post(edit{Action: "apply-update", Selection: info.Selection, Managed: true}, &installed); err != nil {
+		applyCtx, cancelApply := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancelApply()
+		installed, err := u.apply(applyCtx, info.Selection, m.service.exe)
+		if err != nil {
 			return err
 		}
 		if !installed.Applied {

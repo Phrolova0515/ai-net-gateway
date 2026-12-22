@@ -333,18 +333,19 @@ func TestServiceModeBlocksWebUpdateAndQuit(t *testing.T) {
 	default:
 	}
 
-	// Web UI apply-update (without managed:true) must be rejected in service mode.
+	// Web UI apply-update must be rejected in service mode regardless of client payload fields.
 	if w := send(`{"action":"apply-update","selection":"abc"}`); w.Code != 409 {
-		t.Fatalf("expected 409 for unmanaged apply-update in serviceMode, got %d (%s)", w.Code, w.Body.String())
+		t.Fatalf("expected 409 for apply-update in serviceMode, got %d (%s)", w.Code, w.Body.String())
+	}
+	if w := send(`{"action":"apply-update","selection":"abc","managed":true}`); w.Code != 409 {
+		t.Fatalf("expected 409 even when client claims managed=true, got %d (%s)", w.Code, w.Body.String())
 	}
 
-	// Web UI check-update disables direct install and guides user to terminal menu.
+	// Web UI check-update disables direct install and guides user to terminal menu regardless of client fields.
 	if w := send(`{"action":"check-update"}`); w.Code != 200 || strings.Contains(w.Body.String(), `"canInstall":true`) || !strings.Contains(w.Body.String(), "终端菜单") {
-		t.Fatalf("unexpected unmanaged check-update response: %d %s", w.Code, w.Body.String())
+		t.Fatalf("unexpected check-update response: %d %s", w.Code, w.Body.String())
 	}
-
-	// Terminal menu check-update (managed:true) retains canInstall:true.
-	if w := send(`{"action":"check-update","managed":true}`); w.Code != 200 || !strings.Contains(w.Body.String(), `"canInstall":true`) {
-		t.Fatalf("expected managed check-update to allow install: %d %s", w.Code, w.Body.String())
+	if w := send(`{"action":"check-update","managed":true}`); w.Code != 200 || strings.Contains(w.Body.String(), `"canInstall":true`) {
+		t.Fatalf("expected serviceMode check-update to ignore client flags: %d %s", w.Code, w.Body.String())
 	}
 }

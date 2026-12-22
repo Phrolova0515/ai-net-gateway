@@ -110,6 +110,13 @@ jobs:
             bin/ainet-linux-arm64
           retention-days: 1
 
+      - name: Upload built frontend assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist
+          retention-days: 1
+
   package-macos:
     needs: build-core
     runs-on: macos-15
@@ -132,6 +139,20 @@ jobs:
         with:
           name: core-binaries
           path: bin
+
+      - name: Download built frontend assets
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist
+
+      - name: Run macOS native tests and vet
+        shell: bash
+        run: |
+          set -euo pipefail
+          tags=ts_omit_logtail,ts_omit_netlog,ts_omit_desktop_sessions
+          go test -race -tags "$tags" ./...
+          go vet -tags "$tags" ./...
 
       - name: Package, sign, and notarize macOS app
         id: mac

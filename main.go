@@ -207,7 +207,7 @@ func launch(dir, path string, p profile, opts launchOptions) error {
 	}
 	defer os.Remove(path)
 	initialNotice, initialNode := a.notice, a.node
-	if runtime.GOOS == "windows" && initialNotice == "" {
+	if (runtime.GOOS == "windows" || (runtime.GOOS == "linux" && opts.service)) && initialNotice == "" {
 		if exe, err := executablePath(); err == nil {
 			if _, err := os.Lstat(exe + ".ainet-rollback"); err == nil {
 				a.onReady = sync.OnceFunc(func() { cleanupRollback(exe) })

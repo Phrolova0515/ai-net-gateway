@@ -48,7 +48,7 @@
 **验收**
 
 - [x] 明确 v0.2.0 用户的迁移方式，例如先发布旧格式兼容过渡版，或在发布说明中明确首次需手动安装。不能只验证新版升级到新版。（已明确双阶段方案并写入 `.github/workflows/release.yml` 发布说明：无 Developer ID 凭据时先发 `v0.2.0` 旧格式兼容过渡版将更新器升级到新版；启用正式签名包后，Release 说明明确提示仍停留在 `v0.2.0` 的用户通过过渡版或手动替换 `AI Net.app` 一次。）
-- [ ] 使用最终签名包验证升级，保留签名资源，核实应用标识、版本和签名有效性。异常路径、缺失文件、版本不符时保留旧版。验证成功和失败两条路径的暂存文件清理。（**代码与模拟回归已完成，待最终签名包真机验证**：`mac_bundle.go` 已改用 XML 解析 `Info.plist`，支持 `Contents/_CodeSignature/*`、`Contents/CodeResources`、`ditto` 目录项并安全忽略有界 `__MACOSX/` 元数据目录，`release.yml` 已改用 `ditto --norsrc --keepParent`，`package_mac.go` 已改为校验 `.app` 目标并经独立临时目录原子替换；`mac_bundle_test.go` 纯模拟测试已与 `mac_verify_darwin_test.go` 原生 `codesign` 集成测试分离，确保三端通过。仍需在配置 Developer ID 凭据后用最终签名包在 macOS 上做端到端升级复验。）
+- [ ] 使用最终签名包验证升级，保留签名资源，核实应用标识、版本和签名有效性。异常路径、缺失文件、版本不符时保留旧版。验证成功和失败两条路径的暂存文件清理。（**代码与模拟回归已完成，待最终签名包真机验证**：`mac_bundle.go` 已改用 XML 解析 `Info.plist`，支持 `Contents/_CodeSignature/*`、`Contents/CodeResources`、`ditto` 目录项并安全忽略有界 `__MACOSX/` 元数据目录，`release.yml` 已改用 `ditto --norsrc --keepParent` 并在 `macos-15` 任务中补跑原生 `go test -race` 与 `go vet`；`package_mac.go` 已改为精确解析 `CFBundleIdentifier` 且在替换与恢复双重失败时保留原应用备份目录；`mac_bundle_test.go` 纯模拟测试已与 `mac_verify_darwin_test.go` 原生 `codesign` 集成测试分离。仍需在配置 Developer ID 凭据后用最终签名包在 macOS 上做端到端升级复验。）
 
 ## P2 · 05 Linux 在线更新未确认新服务就绪，失败后不能自动恢复
 
@@ -56,8 +56,8 @@
 
 **验收**
 
-- [x] 在线与本地更新都在新服务就绪后才删除备份。在线更新应以目标发布版本为准，不能直接沿用旧菜单进程的 `appVersion`。（已将 `console_linux.go` 菜单 7 与 `shortcut_linux.go` 菜单 9 统一接入 `swapAndVerify` / `waitForVersion(avoidPID, wantVersion)`：运行态更新在新服务就绪并核验 `info.Latest` 后删备份，失败回滚重启后同步等待旧服务恢复就绪；停止态更新先通过 `ainet -version` 校验新程序再删备份；`serviceMode` 下禁止网页端绕过回滚直接 `apply-update` 或 `quit` 导致 `Restart=on-failure` 服务退出失联。）
-- [x] 在隔离环境模拟重启失败、新进程立即退出、就绪超时和版本不符。失败后旧程序能重新响应，配置和节点身份保持不变。若恢复也失败，应报告备份位置及失败原因。（已在 WSL Linux 中通过 `TestOnlineUpdateVerificationAndRollback`（含回滚恢复失败子用例）、`TestLocalUpdateRollback`（含停止态 `-version` 校验回滚）、`TestUpgradeRestoreFailureReportsBackupPath` 与 `TestServiceModeBlocksWebUpdateAndQuit` 全量验证通过。）
+- [x] 在线与本地更新都在新服务就绪后才删除备份。在线更新应以目标发布版本为准，不能直接沿用旧菜单进程的 `appVersion`。（已将 `console_linux.go` 菜单 7 与 `shortcut_linux.go` 菜单 9 统一接入 `swapAndVerify` / `waitForVersion(avoidPID, wantVersion)`：运行态更新直接由可信终端菜单执行 Ed25519/SHA-256 校验与替换，新服务就绪并核验 `info.Latest` 后删备份，失败回滚重启后同步等待旧服务恢复就绪；停止态更新先精确提取 `-version` 版本号比对（防 `v0.2.1` 误匹配 `v0.2.10`），并将旧版保留在 `.ainet-rollback` 直至下次服务真正启动就绪（`main.go` `onReady` 或菜单 `startOrRestart` 确认后才清理，启动失败则自动回滚）；`serviceMode` 服务端无条件拒绝网页端 `apply-update` 与 `quit`，不再依赖任何客户端字段。）
+- [x] 在隔离环境模拟重启失败、新进程立即退出、就绪超时和版本不符。失败后旧程序能重新响应，配置和节点身份保持不变。若恢复也失败，应报告备份位置及失败原因。（已在 WSL Linux 中通过 `TestOnlineUpdateVerificationAndRollback`、`TestLocalUpdateRollback`、`TestStoppedUpgradeVersionPrecisionAndStartupRollback`、`TestUpgradeRestoreFailureReportsBackupPath` 与 `TestServiceModeBlocksWebUpdateAndQuit` 全量验证通过。）
 
 ## P2 · 06 Linux 无控制终端时安装脚本未进入保存分支
 

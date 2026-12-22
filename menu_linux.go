@@ -407,7 +407,7 @@ func (m *consoleMenu) action(option string, st serviceState, p profile) error {
 				return err
 			}
 		}
-		return m.service.ctl("restart")
+		return m.service.startOrRestart(st)
 	case "6":
 		ok, err := m.pick("停止后本次开机将无法远程访问  [1] 确认  [0] 返回", "0", "01")
 		if err != nil || ok == "0" {

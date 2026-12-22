@@ -283,6 +283,7 @@ func (s userService) uninstall() error {
 	if err = os.Remove(s.unit); err != nil {
 		return err
 	}
+	cleanupRollback(s.exe)
 	if err = os.Remove(s.exe); err != nil && !os.IsNotExist(err) {
 		return err
 	}

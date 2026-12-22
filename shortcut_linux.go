@@ -204,14 +204,55 @@ func (s userService) upgrade(st serviceState, source string) error {
 	})
 }
 
+func parseBinaryVersion(out string) (string, bool) {
+	line, _, _ := strings.Cut(strings.TrimSpace(out), "\n")
+	fields := strings.Fields(line)
+	if len(fields) < 3 || fields[0] != "AI" || fields[1] != "Net" {
+		return "", false
+	}
+	return fields[2], true
+}
+
 func (s userService) verifyOfflineBinary(wantVersion string) error {
 	out, err := s.run(s.exe, "-version")
 	if err != nil {
 		return fmt.Errorf("新程序自检失败：%w", err)
 	}
-	if wantVersion != "" && !strings.Contains(out, "AI Net "+wantVersion) {
-		return fmt.Errorf("新程序版本不符（期望 %s，输出 %s）", safeText(wantVersion), safeText(out))
+	if wantVersion != "" {
+		got, ok := parseBinaryVersion(out)
+		if !ok || got != wantVersion {
+			return fmt.Errorf("新程序版本不符（期望 %s，输出 %s）", safeText(wantVersion), safeText(out))
+		}
 	}
+	return nil
+}
+
+func (s userService) startOrRestart(st serviceState) error {
+	if !hasPendingRollback(s.exe) {
+		return s.ctl("restart")
+	}
+	err := s.ctl("restart")
+	if err == nil {
+		err = s.waitForVersion(st.pid, "")
+	}
+	if err != nil {
+		failedPID := 0
+		if cur, sErr := s.state(); sErr == nil && cur.pid != st.pid {
+			failedPID = cur.pid
+		}
+		backup, rErr := restorePendingRollback(s.exe)
+		if rErr != nil {
+			return fmt.Errorf("启动新版本失败（%v），自动恢复失败，旧程序保留在 %s：%w", err, backup, rErr)
+		}
+		if restartErr := s.ctl("restart"); restartErr != nil {
+			return fmt.Errorf("启动新版本失败（%v），已恢复旧程序到 %s，但重启旧服务失败：%w", err, s.exe, restartErr)
+		}
+		if verifyErr := s.waitForVersion(failedPID, ""); verifyErr != nil {
+			return fmt.Errorf("启动新版本失败（%v），已恢复旧程序到 %s，但未能确认旧服务恢复就绪：%w", err, s.exe, verifyErr)
+		}
+		return fmt.Errorf("启动新版本失败，已恢复原程序并确认旧服务恢复就绪：%w", err)
+	}
+	cleanupRollback(s.exe)
 	return nil
 }
 
@@ -277,16 +318,26 @@ func (s userService) swapAndVerifyWithRestore(
 			}
 			return fmt.Errorf("更新失败，已恢复原程序并确认旧服务恢复就绪：%w", err)
 		}
-	} else {
-		if err = s.verifyOfflineBinary(wantVersion); err != nil {
-			if restore := restoreRename(prev, s.exe); restore != nil {
-				keepDir = true
-				return fmt.Errorf("更新失败（%v），恢复失败，旧程序保留在 %s：%w", err, prev, restore)
-			}
-			return fmt.Errorf("更新失败，已恢复原程序：%w", err)
-		}
+		cleanupRollback(s.exe)
+		return os.Remove(prev)
 	}
-	return os.Remove(prev)
+	// Stopped/failed service: verify exact version first, then keep the rollback
+	// backup until the service actually starts and confirms readiness.
+	if err = s.verifyOfflineBinary(wantVersion); err != nil {
+		if restore := restoreRename(prev, s.exe); restore != nil {
+			keepDir = true
+			return fmt.Errorf("更新失败（%v），恢复失败，旧程序保留在 %s：%w", err, prev, restore)
+		}
+		return fmt.Errorf("更新失败，已恢复原程序：%w", err)
+	}
+	if err = savePendingRollback(s.exe, prev); err != nil {
+		if restore := restoreRename(prev, s.exe); restore != nil {
+			keepDir = true
+			return fmt.Errorf("保存回滚备份失败（%v），恢复失败，旧程序保留在 %s：%w", err, prev, restore)
+		}
+		return fmt.Errorf("保存回滚备份失败，已恢复原程序：%w", err)
+	}
+	return nil
 }
 
 func (s userService) waitForVersion(avoidPID int, wantVersion string) error {

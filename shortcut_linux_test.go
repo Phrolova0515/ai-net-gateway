@@ -3,6 +3,10 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -114,10 +119,141 @@ func TestLocalUpdateRollback(t *testing.T) {
 	if b, err := os.ReadFile(s.exe); err != nil || string(b) != "new" {
 		t.Fatal(string(b), err)
 	}
+	// Stopped upgrade must retain rollback backup until the service actually starts and confirms readiness.
+	if !hasPendingRollback(s.exe) {
+		t.Fatal("stopped upgrade deleted backup before service startup confirmation")
+	}
+	cleanupRollback(s.exe)
+	if hasPendingRollback(s.exe) {
+		t.Fatal("cleanupRollback did not retire verified backup")
+	}
+}
+
+func TestStoppedUpgradeVersionPrecisionAndStartupRollback(t *testing.T) {
+	origTimeout, origPoll, origAppVer := upgradeWaitTimeout, upgradePollInterval, appVersion
+	upgradeWaitTimeout = 150 * time.Millisecond
+	upgradePollInterval = 10 * time.Millisecond
+	appVersion = "v0.2.1"
+	defer func() {
+		upgradeWaitTimeout = origTimeout
+		upgradePollInterval = origPoll
+		appVersion = origAppVer
+	}()
+
+	// Exact version parsing must NOT confuse v0.2.10 with v0.2.1.
+	if got, ok := parseBinaryVersion("AI Net v0.2.10 (Phrolova0515/ai-net-gateway)\n"); !ok || got != "v0.2.10" {
+		t.Fatalf("unexpected parseBinaryVersion: %q %v", got, ok)
+	}
+
+	home := t.TempDir()
+	var mu sync.Mutex
+	versionOut := "AI Net v0.2.10 (test)" // substring traps v0.2.1 if using strings.Contains
+	activeState := "inactive"
+	currentPID := 0
+	servedVersion := "v0.2.0"
+	restarts := 0
+	ownerToken := "owner-secret"
+
+	var srv *httptest.Server
+	var svc userService
+	writeInst := func(pid int) {
+		inst := instance{Addr: srv.Listener.Addr().String(), Wake: "wake", Owner: ownerToken, PID: pid}
+		if err := saveJSON(filepath.Join(svc.dir, "instance.json"), inst); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runCmd := func(name string, args ...string) (string, error) {
+		line := name + " " + strings.Join(args, " ")
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case len(args) == 1 && args[0] == "-version":
+			return versionOut, nil
+		case strings.HasPrefix(line, "loginctl show-user "):
+			return "yes", nil
+		case strings.HasPrefix(line, "systemctl --user show "):
+			return fmt.Sprintf("ActiveState=%s\nUnitFileState=enabled\nMainPID=%d", activeState, currentPID), nil
+		case strings.HasPrefix(line, "systemctl --user restart "):
+			restarts++
+			if restarts == 1 {
+				// New binary passed -version, but fails when started as a service!
+				activeState = "failed"
+				currentPID = 0
+				return "", nil
+			}
+			// Rollback restart brings old service up.
+			activeState = "active"
+			currentPID = 500
+			servedVersion = "v0.2.0"
+			writeInst(currentPID)
+			return "", nil
+		}
+		return "", nil
+	}
+
+	var err error
+	svc, err = servicePaths(home, filepath.Join(home, ".config"), filepath.Join(home, ".config", "AI Net"), runCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(home, "download")
+	if err := os.WriteFile(src, []byte("old-v0.2.0"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.install(profile{Role: "device", Name: "rm10"}, src); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, []byte("new-v0.2.1"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ver := servedVersion
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(setup{Version: ver})
+	}))
+	defer srv.Close()
+
+	// 1. Substring trap: v0.2.10 output must be rejected when expecting v0.2.1, rolling back immediately.
+	if err := svc.upgrade(serviceState{active: "inactive"}, src); err == nil {
+		t.Fatal("accepted v0.2.10 when expecting v0.2.1")
+	}
+	if b, err := os.ReadFile(svc.exe); err != nil || string(b) != "old-v0.2.0" {
+		t.Fatalf("exe not restored after version mismatch: %q %v", b, err)
+	}
+
+	// 2. Exact version passes -version check while stopped -> backup MUST remain until service starts.
+	mu.Lock()
+	versionOut = "AI Net v0.2.1 (test)"
+	mu.Unlock()
+	if err := svc.upgrade(serviceState{active: "inactive"}, src); err != nil {
+		t.Fatalf("stopped upgrade failed: %v", err)
+	}
+	if b, err := os.ReadFile(svc.exe); err != nil || string(b) != "new-v0.2.1" {
+		t.Fatalf("unexpected exe after stopped upgrade: %q %v", b, err)
+	}
+	if !hasPendingRollback(svc.exe) {
+		t.Fatal("expected rollback backup preserved after stopped upgrade")
+	}
+
+	// 3. Subsequent start fails -> startOrRestart automatically restores old-v0.2.0 and confirms recovery.
+	err = svc.startOrRestart(serviceState{active: "inactive"})
+	if err == nil || !strings.Contains(err.Error(), "已恢复原程序并确认旧服务恢复就绪") {
+		t.Fatalf("expected automatic startup rollback error, got %v", err)
+	}
+	if b, err := os.ReadFile(svc.exe); err != nil || string(b) != "old-v0.2.0" {
+		t.Fatalf("old binary not restored after startup failure: %q %v", b, err)
+	}
+	if hasPendingRollback(svc.exe) {
+		t.Fatal("pending rollback dir should be retired after restore")
+	}
 }
 
 func TestOnlineUpdateVerificationAndRollback(t *testing.T) {
-	origTimeout, origPoll, origAppVer := upgradeWaitTimeout, upgradePollInterval, appVersion
+	origTimeout, origPoll, origAppVer, origUpdater := upgradeWaitTimeout, upgradePollInterval, appVersion, linuxUpdater
 	upgradeWaitTimeout = 150 * time.Millisecond
 	upgradePollInterval = 10 * time.Millisecond
 	appVersion = "v0.2.0"
@@ -125,7 +261,53 @@ func TestOnlineUpdateVerificationAndRollback(t *testing.T) {
 		upgradeWaitTimeout = origTimeout
 		upgradePollInterval = origPoll
 		appVersion = origAppVer
+		linuxUpdater = origUpdater
 	}()
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asset := releaseAssetName("linux", runtime.GOARCH)
+	newPayload := []byte("new-v0.3.0-binary")
+	sum := sha256.Sum256(newPayload)
+	sumsText := hex.EncodeToString(sum[:]) + "  " + asset + "\n"
+	sigBytes := ed25519.Sign(priv, []byte("owner/repo\nv0.3.0\n"+sumsText))
+
+	releaseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := "http://" + r.Host + "/"
+		switch r.URL.Path {
+		case "/repos/owner/repo/releases/latest":
+			json.NewEncoder(w).Encode(githubRelease{
+				TagName: "v0.3.0",
+				Assets: []releaseAsset{
+					{ID: 1, Name: asset, BrowserDownloadURL: base + asset},
+					{ID: 2, Name: checksumAssetName, BrowserDownloadURL: base + checksumAssetName},
+					{ID: 3, Name: signatureAssetName, BrowserDownloadURL: base + signatureAssetName},
+				},
+			})
+		case "/" + asset:
+			w.Write(newPayload)
+		case "/" + checksumAssetName:
+			w.Write([]byte(sumsText))
+		case "/" + signatureAssetName:
+			w.Write(sigBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer releaseSrv.Close()
+
+	linuxUpdater = func() updater {
+		return updater{
+			api:       releaseSrv.URL,
+			repo:      "owner/repo",
+			current:   appVersion,
+			osName:    "linux",
+			arch:      runtime.GOARCH,
+			publicKey: pub,
+		}
+	}
 
 	type scenario struct {
 		name            string
@@ -284,28 +466,8 @@ func TestOnlineUpdateVerificationAndRollback(t *testing.T) {
 				switch q.Action {
 				case "status":
 					json.NewEncoder(w).Encode(setup{Version: ver})
-				case "check-update":
-					json.NewEncoder(w).Encode(updateInfo{
-						Current:    ver,
-						Latest:     "v0.3.0",
-						Available:  true,
-						CanInstall: true,
-						Selection:  "sel-030",
-						Message:    "ready",
-					})
-				case "apply-update":
-					tmp := filepath.Join(filepath.Dir(svc.exe), ".dl-tmp")
-					if err := os.WriteFile(tmp, []byte("new-v0.3.0-binary"), 0700); err != nil {
-						http.Error(w, err.Error(), 500)
-						return
-					}
-					if err := replaceExecutable(svc.exe, tmp, "linux"); err != nil {
-						http.Error(w, err.Error(), 500)
-						return
-					}
-					json.NewEncoder(w).Encode(updateInfo{Current: ver, Latest: "v0.3.0", Applied: true})
 				default:
-					http.Error(w, "unknown", 400)
+					http.Error(w, "service mode forbids direct update", 409)
 				}
 			}))
 			defer srv.Close()

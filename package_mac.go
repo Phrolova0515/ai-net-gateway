@@ -6,6 +6,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/xml"
 	"errors"
 	"flag"
 	"fmt"
@@ -92,6 +93,69 @@ func copyFile(dst, src string, mode os.FileMode) error {
 	return err
 }
 
+func parseBundleID(data []byte) (string, error) {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	inPlist := false
+	dictDepth := 0
+	pendingKey := ""
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "plist":
+				inPlist = true
+			case "dict":
+				if inPlist {
+					dictDepth++
+					if dictDepth > 1 {
+						pendingKey = ""
+					}
+				}
+			case "key":
+				if inPlist && dictDepth == 1 {
+					var k string
+					if err := dec.DecodeElement(&k, &t); err != nil {
+						return "", err
+					}
+					pendingKey = k
+				}
+			case "string":
+				if inPlist && dictDepth == 1 && pendingKey != "" {
+					var v string
+					if err := dec.DecodeElement(&v, &t); err != nil {
+						return "", err
+					}
+					if pendingKey == "CFBundleIdentifier" {
+						return v, nil
+					}
+					pendingKey = ""
+				}
+			default:
+				if inPlist && dictDepth == 1 {
+					pendingKey = ""
+				}
+			}
+		case xml.EndElement:
+			switch t.Name.Local {
+			case "dict":
+				if inPlist && dictDepth > 0 {
+					dictDepth--
+				}
+			case "plist":
+				inPlist = false
+			}
+		}
+	}
+	return "", errors.New("missing CFBundleIdentifier")
+}
+
 func validateOutAppPath(raw string) (string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return "", errors.New("empty -out-app path")
@@ -106,8 +170,12 @@ func validateOutAppPath(raw string) (string, error) {
 			return "", fmt.Errorf("refusing to replace non-directory or symlink %q", dst)
 		}
 		plist, err := os.ReadFile(filepath.Join(dst, "Contents", "Info.plist"))
-		if err != nil || !bytes.Contains(plist, []byte("<string>local.ainet.desktop</string>")) {
-			return "", fmt.Errorf("refusing to overwrite existing directory %q without AI Net Info.plist", dst)
+		if err != nil {
+			return "", fmt.Errorf("refusing to overwrite existing directory %q without readable Info.plist", dst)
+		}
+		id, err := parseBundleID(plist)
+		if err != nil || id != "local.ainet.desktop" {
+			return "", fmt.Errorf("refusing to overwrite existing directory %q with unexpected CFBundleIdentifier %q", dst, id)
 		}
 	} else if !os.IsNotExist(err) {
 		return "", err
@@ -116,6 +184,10 @@ func validateOutAppPath(raw string) (string, error) {
 }
 
 func buildAppBundle(dst, inBin, ver string) error {
+	return buildAppBundleWithRename(dst, inBin, ver, os.Rename)
+}
+
+func buildAppBundleWithRename(dst, inBin, ver string, rename func(string, string) error) error {
 	parent := filepath.Dir(dst)
 	if err := os.MkdirAll(parent, 0755); err != nil {
 		return err
@@ -124,7 +196,12 @@ func buildAppBundle(dst, inBin, ver string) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmpDir)
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			os.RemoveAll(tmpDir)
+		}
+	}()
 
 	staged := filepath.Join(tmpDir, filepath.Base(dst))
 	plistPath := filepath.Join(staged, "Contents", "Info.plist")
@@ -144,13 +221,16 @@ func buildAppBundle(dst, inBin, ver string) error {
 	backup := ""
 	if _, err := os.Lstat(dst); err == nil {
 		backup = filepath.Join(tmpDir, "previous.app")
-		if err := os.Rename(dst, backup); err != nil {
+		if err := rename(dst, backup); err != nil {
 			return err
 		}
 	}
-	if err := os.Rename(staged, dst); err != nil {
+	if err := rename(staged, dst); err != nil {
 		if backup != "" {
-			_ = os.Rename(backup, dst)
+			if restoreErr := rename(backup, dst); restoreErr != nil {
+				keepTmp = true
+				return fmt.Errorf("replace %q failed (%v) and restore failed (%w); original app preserved at %q", dst, err, restoreErr, backup)
+			}
 		}
 		return err
 	}
