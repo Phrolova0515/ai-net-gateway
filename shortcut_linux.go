@@ -151,6 +151,11 @@ func (m *consoleMenu) localUpdate(st serviceState) error {
 			return err
 		}
 		if before != after {
+			if st.active == "active" {
+				if _, err := s.preflightUpdate(st); err != nil {
+					return err
+				}
+			}
 			v, err := m.pick("用当前文件 "+safeText(appVersion)+" 替换服务程序，保留配置，运行中的服务将重启。请确认文件来源可信。\n[1] 更新并安装 ainet 命令（按需配置 Bash PATH）  [0] 返回", "0", "01")
 			if err != nil || v == "0" {
 				return err
@@ -158,7 +163,11 @@ func (m *consoleMenu) localUpdate(st serviceState) error {
 			if err = s.upgrade(st, "/proc/self/exe"); err != nil {
 				return err
 			}
-			fmt.Fprintln(m.out, "服务已更新。")
+			if st.active == "active" {
+				fmt.Fprintln(m.out, "服务已更新。")
+			} else {
+				fmt.Fprintln(m.out, "新程序已安装，下次启动时将验证服务，失败会自动恢复旧版。")
+			}
 			m.setupCommand()
 			return nil
 		}
@@ -171,36 +180,18 @@ func (m *consoleMenu) localUpdate(st serviceState) error {
 }
 
 var (
-	upgradeWaitTimeout  = 12 * time.Second
+	upgradeWaitTimeout  = 30 * time.Second
 	upgradePollInterval = 300 * time.Millisecond
 )
 
 func (s userService) upgrade(st serviceState, source string) error {
-	oldVersion := ""
-	if st.active == "active" {
-		if c, err := s.session(st); err == nil {
-			if d, err := c.status(); err == nil {
-				oldVersion = d.Version
-			}
+	return s.swapAndVerify(st, "", appVersion, func(target string) error {
+		src, err := os.Open(source)
+		if err != nil {
+			return err
 		}
-	}
-	dir, err := os.MkdirTemp(filepath.Dir(s.exe), ".stage-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(dir)
-	src, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	next := filepath.Join(dir, "new")
-	if err = writeExclusive(next, src, 0700); err != nil {
-		return err
-	}
-	defer os.Remove(next)
-	return s.swapAndVerify(st, oldVersion, appVersion, func() error {
-		return os.Rename(next, s.exe)
+		defer src.Close()
+		return writeExclusive(target, src, 0700)
 	})
 }
 
@@ -213,137 +204,139 @@ func parseBinaryVersion(out string) (string, bool) {
 	return fields[2], true
 }
 
-func (s userService) verifyOfflineBinary(wantVersion string) error {
-	out, err := s.run(s.exe, "-version")
+func (s userService) binaryVersion(path string) (string, error) {
+	out, err := s.run(path, "-version")
 	if err != nil {
-		return fmt.Errorf("新程序自检失败：%w", err)
+		return "", fmt.Errorf("程序自检失败：%w", err)
 	}
-	if wantVersion != "" {
-		got, ok := parseBinaryVersion(out)
-		if !ok || got != wantVersion {
-			return fmt.Errorf("新程序版本不符（期望 %s，输出 %s）", safeText(wantVersion), safeText(out))
-		}
+	v, ok := parseBinaryVersion(out)
+	if !ok {
+		return "", fmt.Errorf("无法识别版本号：%s", safeText(out))
 	}
-	return nil
+	return v, nil
 }
 
 func (s userService) startOrRestart(st serviceState) error {
-	if !hasPendingRollback(s.exe) {
+	rec, err := pendingRecord(s.exe)
+	if err != nil {
+		return err
+	}
+	if rec.After == "" {
 		return s.ctl("restart")
 	}
+	release, err := serviceGate(s.dir).acquire(true)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err = s.ensureGuard(); err != nil {
+		return err
+	}
+	return s.restartPending(st, rec, os.Rename)
+}
+
+func (s userService) restartPending(st serviceState, rec rollbackRecord, restore func(string, string) error) error {
 	err := s.ctl("restart")
 	if err == nil {
-		err = s.waitForVersion(st.pid, "")
+		// systemctl returns after the post-start check. Also verify the PID and
+		// version when using a manager that hasn't loaded the new hooks yet.
+		if rec.Version == "" {
+			rec.Version, err = s.binaryVersion(s.exe)
+		}
+		if err == nil {
+			err = s.waitForVersion(st.pid, rec.Version)
+		}
 	}
-	if err != nil {
-		failedPID := 0
-		if cur, sErr := s.state(); sErr == nil && cur.pid != st.pid {
-			failedPID = cur.pid
-		}
-		backup, rErr := restorePendingRollback(s.exe)
-		if rErr != nil {
-			return fmt.Errorf("启动新版本失败（%v），自动恢复失败，旧程序保留在 %s：%w", err, backup, rErr)
-		}
-		if restartErr := s.ctl("restart"); restartErr != nil {
-			return fmt.Errorf("启动新版本失败（%v），已恢复旧程序到 %s，但重启旧服务失败：%w", err, s.exe, restartErr)
-		}
-		if verifyErr := s.waitForVersion(failedPID, ""); verifyErr != nil {
-			return fmt.Errorf("启动新版本失败（%v），已恢复旧程序到 %s，但未能确认旧服务恢复就绪：%w", err, s.exe, verifyErr)
-		}
-		return fmt.Errorf("启动新版本失败，已恢复原程序并确认旧服务恢复就绪：%w", err)
+	if err == nil {
+		return s.confirmUpgrade(rec)
 	}
-	cleanupRollback(s.exe)
-	return nil
+	failedPID := 0
+	if cur, e := s.state(); e == nil && cur.pid != st.pid {
+		failedPID = cur.pid
+	}
+	if e := restorePending(s.exe, rec, restore); e != nil {
+		return fmt.Errorf("更新失败（%v），自动恢复失败：%w", err, e)
+	}
+	if e := s.ctl("restart"); e != nil {
+		return fmt.Errorf("更新失败（%v），已恢复旧程序到 %s，但重启旧服务失败：%w", err, s.exe, e)
+	}
+	if e := s.waitForVersion(failedPID, rec.OldVersion); e != nil {
+		return fmt.Errorf("更新失败（%v），已恢复旧程序到 %s，但未能确认旧服务恢复就绪：%w", err, s.exe, e)
+	}
+	return fmt.Errorf("更新失败，已恢复原程序并确认旧服务恢复就绪：%w", err)
 }
 
-func (s userService) swapAndVerify(st serviceState, oldVersion, wantVersion string, installFn func() error) error {
-	return s.swapAndVerifyWithRestore(st, oldVersion, wantVersion, installFn, os.Rename)
-}
-
-func (s userService) swapAndVerifyWithRestore(
-	st serviceState,
-	oldVersion, wantVersion string,
-	installFn func() error,
-	restoreRename func(string, string) error,
-) error {
+func (s userService) swapAndVerify(st serviceState, oldVersion, wantVersion string, stage func(string) error) error {
 	if st.active != "active" && st.active != "inactive" && st.active != "failed" {
 		return errors.New("服务正在切换状态，请稍后重试")
 	}
-	dir, err := os.MkdirTemp(filepath.Dir(s.exe), ".upgrade-*")
+	dir, err := os.MkdirTemp(filepath.Dir(s.exe), ".stage-*")
 	if err != nil {
 		return err
 	}
-	keepDir := false
-	defer func() {
-		if !keepDir {
-			os.Remove(dir)
-		}
-	}()
-	prev := filepath.Join(dir, "previous")
-	if err = os.Link(s.exe, prev); err != nil {
+	defer os.Remove(dir)
+	next := filepath.Join(dir, "next")
+	defer os.Remove(next)
+	if err = stage(next); err != nil {
 		return err
 	}
-	if err = installFn(); err != nil {
-		curSt, curErr := os.Lstat(s.exe)
-		prevSt, prevErr := os.Lstat(prev)
-		if curErr != nil || (prevErr == nil && !os.SameFile(curSt, prevSt)) {
-			if restore := restoreRename(prev, s.exe); restore != nil {
-				keepDir = true
-				return fmt.Errorf("更新失败（%v），恢复失败，旧程序保留在 %s：%w", err, prev, restore)
-			}
-			return fmt.Errorf("更新失败，已恢复原程序：%w", err)
-		}
-		os.Remove(prev)
+	if err = os.Chmod(next, 0700); err != nil {
 		return err
+	}
+	if st.active != "active" {
+		got, err := s.binaryVersion(next)
+		if err != nil {
+			return err
+		}
+		if got != wantVersion {
+			return fmt.Errorf("新程序版本不符（期望 %s，实际 %s）", safeText(wantVersion), safeText(got))
+		}
+	}
+	// Downloading can take minutes. Recheck under the lock after staging so
+	// sessions begun during the download are protected too.
+	release, err := serviceGate(s.dir).acquire(true)
+	if err != nil {
+		return err
+	}
+	defer release()
+	now, err := s.state()
+	if err != nil {
+		return err
+	}
+	if now.active != st.active || now.pid != st.pid {
+		return errors.New("服务状态已变化，请重新检查更新")
 	}
 	if st.active == "active" {
-		err = s.ctl("restart")
-		if err == nil {
-			err = s.waitForVersion(st.pid, wantVersion)
-		}
+		d, err := s.updateStatus(st)
 		if err != nil {
-			failedPID := 0
-			if cur, sErr := s.state(); sErr == nil && cur.pid != st.pid {
-				failedPID = cur.pid
-			}
-			if restore := restoreRename(prev, s.exe); restore != nil {
-				keepDir = true
-				return fmt.Errorf("更新失败（%v），恢复失败，旧程序保留在 %s：%w", err, prev, restore)
-			}
-			if restartErr := s.ctl("restart"); restartErr != nil {
-				return fmt.Errorf("更新失败（%v），已恢复旧程序到 %s，但重启旧服务失败：%w", err, s.exe, restartErr)
-			}
-			if verifyErr := s.waitForVersion(failedPID, oldVersion); verifyErr != nil {
-				return fmt.Errorf("更新失败（%v），已恢复旧程序到 %s，但未能确认旧服务恢复就绪：%w", err, s.exe, verifyErr)
-			}
-			return fmt.Errorf("更新失败，已恢复原程序并确认旧服务恢复就绪：%w", err)
+			return err
 		}
-		cleanupRollback(s.exe)
-		return os.Remove(prev)
-	}
-	// Stopped/failed service: verify exact version first, then keep the rollback
-	// backup until the service actually starts and confirms readiness.
-	if err = s.verifyOfflineBinary(wantVersion); err != nil {
-		if restore := restoreRename(prev, s.exe); restore != nil {
-			keepDir = true
-			return fmt.Errorf("更新失败（%v），恢复失败，旧程序保留在 %s：%w", err, prev, restore)
+		if oldVersion != "" && d.Version != oldVersion {
+			return errors.New("服务版本已变化，请重新检查更新")
 		}
-		return fmt.Errorf("更新失败，已恢复原程序：%w", err)
+		oldVersion = d.Version
 	}
-	if err = savePendingRollback(s.exe, prev); err != nil {
-		if restore := restoreRename(prev, s.exe); restore != nil {
-			keepDir = true
-			return fmt.Errorf("保存回滚备份失败（%v），恢复失败，旧程序保留在 %s：%w", err, prev, restore)
-		}
-		return fmt.Errorf("保存回滚备份失败，已恢复原程序：%w", err)
+	if err = s.ensureGuard(); err != nil {
+		return err
 	}
-	return nil
+	rec, err := stageRollback(s.exe, next, oldVersion, wantVersion)
+	if err != nil {
+		return err
+	}
+	if st.active != "active" {
+		return nil
+	}
+	return s.restartPending(st, rec, os.Rename)
 }
 
 func (s userService) waitForVersion(avoidPID int, wantVersion string) error {
+	return s.waitReady(avoidPID, wantVersion, s.state)
+}
+
+func (s userService) waitReady(avoidPID int, wantVersion string, state func() (serviceState, error)) error {
 	deadline := time.Now().Add(upgradeWaitTimeout)
 	for time.Now().Before(deadline) {
-		st, err := s.state()
+		st, err := state()
 		if err != nil {
 			return err
 		}

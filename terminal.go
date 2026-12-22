@@ -60,37 +60,46 @@ func (l *link) forwardSSH() {
 			if l.sshSem != nil {
 				defer func() { <-l.sshSem }()
 			}
-			defer remote.Close()
-			idCtx, idCancel := context.WithTimeout(l.ctx, 5*time.Second)
-			d, err := l.mesh.identify(idCtx, remote.RemoteAddr().String())
-			idCancel()
-			if err != nil || !l.allowed(l.ctx, d) {
-				return
-			}
-			local, err := net.DialTimeout("tcp", "127.0.0.1:22", 4*time.Second)
-			if err != nil {
-				return
-			}
-			defer local.Close()
-			done := make(chan struct{}, 2)
-			pipe := func(a, b net.Conn) { io.Copy(a, b); done <- struct{}{} }
-			go pipe(local, remote)
-			go pipe(remote, local)
-			tick := time.NewTicker(time.Second)
-			defer tick.Stop()
-			for {
-				select {
-				case <-done:
-					return
-				case <-l.ctx.Done():
-					return
-				case <-tick.C:
-					if !l.allowed(l.ctx, d) {
-						return
-					}
-				}
-			}
+			l.forwardSSHSession(remote, net.DialTimeout)
 		}()
+	}
+}
+
+func (l *link) forwardSSHSession(remote net.Conn, dial func(string, string, time.Duration) (net.Conn, error)) {
+	defer remote.Close()
+	idCtx, idCancel := context.WithTimeout(l.ctx, 5*time.Second)
+	d, err := l.mesh.identify(idCtx, remote.RemoteAddr().String())
+	idCancel()
+	if err != nil || !l.allowed(l.ctx, d) {
+		return
+	}
+	release, err := l.gate.enter()
+	if err != nil {
+		return
+	}
+	defer release()
+	local, err := dial("tcp", "127.0.0.1:22", 4*time.Second)
+	if err != nil {
+		return
+	}
+	defer local.Close()
+	done := make(chan struct{}, 2)
+	pipe := func(a, b net.Conn) { io.Copy(a, b); done <- struct{}{} }
+	go pipe(local, remote)
+	go pipe(remote, local)
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-l.ctx.Done():
+			return
+		case <-tick.C:
+			if !l.allowed(l.ctx, d) {
+				return
+			}
+		}
 	}
 }
 
@@ -158,6 +167,12 @@ func (l *link) terminalSession(w http.ResponseWriter, r *http.Request, g *gatewa
 		return
 	}
 	fail := func(s string) { wsjson.Write(ctx, c, map[string]string{"error": s}) }
+	release, err := g.gate.enter()
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	defer release()
 	id := hello.Device
 	g.mu.Lock()
 	d, ok := g.find(id)

@@ -216,6 +216,14 @@ func (s userService) install(p profile, source string) (err error) {
 			os.Remove(s.exe)
 		}
 	}()
+	if err = s.installGuard(true); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			s.removeGuard()
+		}
+	}()
 	if err = writeExclusive(s.unit, bytes.NewReader(s.unitData()), 0600); err != nil {
 		return err
 	}
@@ -277,11 +285,20 @@ func (s userService) uninstall() error {
 	if err != nil || !ok {
 		return err
 	}
+	guarded, err := s.guardInstalled()
+	if err != nil {
+		return err
+	}
 	if err = s.ctl("disable", "--now"); err != nil {
 		return err
 	}
 	if err = os.Remove(s.unit); err != nil {
 		return err
+	}
+	if guarded {
+		if err = s.removeGuard(); err != nil {
+			return err
+		}
 	}
 	cleanupRollback(s.exe)
 	if err = os.Remove(s.exe); err != nil && !os.IsNotExist(err) {

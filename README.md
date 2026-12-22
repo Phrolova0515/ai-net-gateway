@@ -40,6 +40,8 @@ curl -fsSL https://raw.githubusercontent.com/Phrolova0515/ai-net-gateway/main/in
 
 > 安装完成后在任意目录输入 `ainet` 即可打开管理菜单（查看登录状态、网络诊断、日志、更新或卸载）。若原 Bash 会话的 `PATH` 尚未包含 `~/.local/bin`，重新登录后生效，当前终端也可先执行一次 `export PATH="$PATH:$HOME/.local/bin"`（或直接运行 `~/.local/share/ai-net/ainet`）。无 systemd 的环境也可直接下载二进制前台运行，例如 `./ainet-linux-arm64 -mode device -control https://你的地址 -ssh`。
 
+请等任务和 SSH 会话结束后再更新。在线更新选 7，本地升级请运行下载的新版程序并选 9。若提示旧服务不支持更新互斥，请在本机或独立管理通道中确认空闲后选 6 停止服务，再用新版程序选 9，最后选 5 启动。新程序首次启动未通过检查时，systemd 会恢复旧版。
+
 ### Windows / macOS 桌面端
 
 前往 [GitHub Releases](https://github.com/Phrolova0515/ai-net-gateway/releases/latest) 下载对应安装包，**同一平台只需一个文件**，关闭窗口后自动常驻系统托盘 / 菜单栏：

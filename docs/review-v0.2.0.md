@@ -50,14 +50,19 @@
 - [x] 明确 v0.2.0 用户的迁移方式，例如先发布旧格式兼容过渡版，或在发布说明中明确首次需手动安装。不能只验证新版升级到新版。（已明确双阶段方案并写入 `.github/workflows/release.yml` 发布说明：无 Developer ID 凭据时先发 `v0.2.0` 旧格式兼容过渡版将更新器升级到新版；启用正式签名包后，Release 说明明确提示仍停留在 `v0.2.0` 的用户通过过渡版或手动替换 `AI Net.app` 一次。）
 - [ ] 使用最终签名包验证升级，保留签名资源，核实应用标识、版本和签名有效性。异常路径、缺失文件、版本不符时保留旧版。验证成功和失败两条路径的暂存文件清理。（**代码与模拟回归已完成，待最终签名包真机验证**：`mac_bundle.go` 已改用 XML 解析 `Info.plist`，支持 `Contents/_CodeSignature/*`、`Contents/CodeResources`、`ditto` 目录项并安全忽略有界 `__MACOSX/` 元数据目录，`release.yml` 已改用 `ditto --norsrc --keepParent` 并在 `macos-15` 任务中补跑原生 `go test -race` 与 `go vet`；`package_mac.go` 已改为精确解析 `CFBundleIdentifier` 且在替换与恢复双重失败时保留原应用备份目录；`mac_bundle_test.go` 纯模拟测试已与 `mac_verify_darwin_test.go` 原生 `codesign` 集成测试分离。仍需在配置 Developer ID 凭据后用最终签名包在 macOS 上做端到端升级复验。）
 
-## P2 · 05 Linux 在线更新未确认新服务就绪，失败后不能自动恢复
+## P2 · 05 Linux 更新后的启动验证与自动恢复
 
-**代码检查，未在 RM10 注入启动故障。** 菜单 7 通过 [console_linux.go#L183-L190](../console_linux.go#L183-L190) 调用在线更新，程序被[替换](../update.go#L396-L404)后直接执行重启。菜单 9 的[本地更新](../shortcut_linux.go#L173-L234) 会备份、等待新进程和版本确认，并在失败时恢复旧程序。两条路径对启动失败的处理不同。
+v0.2.0 在线更新后直接重启，停止状态下的本地升级也缺少无人值守恢复。菜单 7 和 9 现在共用[更新流程](../shortcut_linux.go#L269)，开机和菜单启动使用同一组 [systemd 钩子](../guard_linux.go#L14)。
 
 **验收**
 
-- [x] 在线与本地更新都在新服务就绪后才删除备份。在线更新应以目标发布版本为准，不能直接沿用旧菜单进程的 `appVersion`。（已将 `console_linux.go` 菜单 7 与 `shortcut_linux.go` 菜单 9 统一接入 `swapAndVerify` / `waitForVersion(avoidPID, wantVersion)`：运行态更新直接由可信终端菜单执行 Ed25519/SHA-256 校验与替换，新服务就绪并核验 `info.Latest` 后删备份，失败回滚重启后同步等待旧服务恢复就绪；停止态更新先精确提取 `-version` 版本号比对（防 `v0.2.1` 误匹配 `v0.2.10`），并将旧版保留在 `.ainet-rollback` 直至下次服务真正启动就绪（`main.go` `onReady` 或菜单 `startOrRestart` 确认后才清理，启动失败则自动回滚）；`serviceMode` 服务端无条件拒绝网页端 `apply-update` 与 `quit`，不再依赖任何客户端字段。）
-- [x] 在隔离环境模拟重启失败、新进程立即退出、就绪超时和版本不符。失败后旧程序能重新响应，配置和节点身份保持不变。若恢复也失败，应报告备份位置及失败原因。（已在 WSL Linux 中通过 `TestOnlineUpdateVerificationAndRollback`、`TestLocalUpdateRollback`、`TestStoppedUpgradeVersionPrecisionAndStartupRollback`、`TestUpgradeRestoreFailureReportsBackupPath` 与 `TestServiceModeBlocksWebUpdateAndQuit` 全量验证通过。）
+- [x] 在替换前保存旧程序、摘要和目标版本。停止时先精确核对 `-version`，首次启动时核对 systemd 主进程、可执行文件和本机接口返回的版本。未联网本身不触发回滚。
+- [x] 在 WSL 的 [systemd 临时用户服务](../systemd_linux_test.go#L45) 中验证异常退出、提前正常退出、响应版本不符、成功启动和运行中更新失败。失败用例均恢复原程序并重新响应。另用隔离测试覆盖超时、恢复失败提示和连续升级。
+- [x] [更新锁](../work_gate.go) 保护任务和 SSH 会话。下载期间新建的任务也会阻止替换。网页端仍不能直接更新或退出后台服务。
+- [x] 在 QEMU 下运行 Linux ARM64 测试，覆盖版本不符、更新中断、连续升级、任务互斥、SSH 终端与网页更新限制。
+- [ ] 在 RM10 上实测停止后升级、断电再上电及联网后重新建立 SSH 连接。
+
+2026-12-22 的后续修复和测试结果见 [Linux 更新守护与互斥机制评审日志](review-linux-guard.md#L5)。
 
 ## P2 · 06 Linux 无控制终端时安装脚本未进入保存分支
 

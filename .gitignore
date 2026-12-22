@@ -22,6 +22,7 @@ instance.json
 profile.json
 session.lock
 menu.lock
+update.lock
 pairings.json
 tailscaled.state*
 tailscaled.log*

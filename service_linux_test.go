@@ -15,10 +15,11 @@ import (
 )
 
 type userManager struct {
-	calls  []string
-	linger bool
-	deny   string
-	pid    int
+	calls   []string
+	linger  bool
+	deny    string
+	pid     int
+	stopped bool
 }
 
 func (u *userManager) run(name string, args ...string) (string, error) {
@@ -36,6 +37,9 @@ func (u *userManager) run(name string, args ...string) (string, error) {
 		}
 		return "no", nil
 	case strings.HasPrefix(line, "systemctl --user show "):
+		if u.stopped {
+			return "ActiveState=inactive\nUnitFileState=enabled\nMainPID=0", nil
+		}
 		return fmt.Sprintf("ActiveState=active\nUnitFileState=enabled\nMainPID=%d", u.pid), nil
 	case len(args) == 1 && args[0] == "-version":
 		return fmt.Sprintf("AI Net %s (test)", appVersion), nil
@@ -116,7 +120,7 @@ func TestUserServiceLifecycle(t *testing.T) {
 	if err := loadJSON(filepath.Join(s.dir, "profile.json"), &saved); err != nil || saved != p {
 		t.Fatal("profile lost", err)
 	}
-	for _, path := range []string{s.unit, s.exe} {
+	for _, path := range []string{s.unit, s.exe, s.guardUnitPath(), s.exe + ".guard"} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatal("installation left behind", path)
 		}
@@ -143,7 +147,7 @@ func TestServiceRollback(t *testing.T) {
 			if err := loadJSON(path, &saved); err != nil || saved != old {
 				t.Fatal(saved, err)
 			}
-			for _, path := range []string{s.unit, s.exe} {
+			for _, path := range []string{s.unit, s.exe, s.guardUnitPath(), s.exe + ".guard"} {
 				if _, err := os.Stat(path); !os.IsNotExist(err) {
 					t.Fatal(path, err)
 				}

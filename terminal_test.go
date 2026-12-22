@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,66 @@ import (
 	"github.com/coder/websocket/wsjson"
 	sshlib "golang.org/x/crypto/ssh"
 )
+
+func TestForwardSSHUpdateLock(t *testing.T) {
+	for _, authorized := range []bool{false, true} {
+		t.Run(map[bool]string{false: "denied", true: "allowed"}[authorized], func(t *testing.T) {
+			peer := Device{ID: "mgr", IP: "100.64.0.2", Online: true}
+			l := &link{ctx: t.Context(), mesh: stubMesh{peer: peer}, gate: serviceGate(t.TempDir()), paired: map[string]Device{}}
+			if authorized {
+				l.paired[peer.ID] = peer
+			}
+			remote, client := net.Pipe()
+			defer client.Close()
+			local, server := net.Pipe()
+			defer server.Close()
+			defer local.Close()
+			dialed := make(chan bool, 1)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				l.forwardSSHSession(remote, func(_, addr string, _ time.Duration) (net.Conn, error) {
+					release, err := l.gate.acquire(true)
+					if err == nil {
+						release()
+					}
+					dialed <- err != nil && addr == "127.0.0.1:22"
+					return local, nil
+				})
+			}()
+			select {
+			case locked := <-dialed:
+				if !authorized || !locked {
+					t.Fatal("unexpected dial or lock missing")
+				}
+				if release, err := l.gate.acquire(true); err == nil {
+					release()
+					t.Fatal("update during forwarding")
+				}
+				client.Close()
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Fatal("forward did not stop")
+				}
+			case <-done:
+				if authorized {
+					t.Fatal("authorized peer rejected")
+				}
+				if _, err := os.Stat(string(l.gate)); !os.IsNotExist(err) {
+					t.Fatalf("denied peer touched update.lock: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("forward timed out")
+			}
+			release, err := l.gate.acquire(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			release()
+		})
+	}
+}
 
 // The test endpoint echoes bytes over a real SSH session, without invoking a shell.
 type echoEndpoint struct {
@@ -105,6 +166,7 @@ func TestTerminal(t *testing.T) {
 	defer ln.Close()
 	go echoSSH(ln, cfg)
 	g := fixtureGateway()
+	g.gate = serviceGate(t.TempDir())
 	if err := g.refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -144,6 +206,10 @@ func TestTerminal(t *testing.T) {
 	}
 	if err = wsjson.Read(ctx, c, &msg); err != nil || !msg.Ready {
 		t.Fatal("login", msg.Error, err)
+	}
+	if release, e := g.gate.acquire(true); e == nil {
+		release()
+		t.Fatal("allowed an update during an SSH terminal session")
 	}
 	if err = wsjson.Write(ctx, c, terminalMessage{Input: "hello"}); err != nil {
 		t.Fatal(err)

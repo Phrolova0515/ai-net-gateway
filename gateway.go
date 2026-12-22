@@ -34,6 +34,7 @@ type job struct {
 	Time    time.Time `json:"time"`
 }
 type gateway struct {
+	gate           workGate
 	discover       discover
 	execute        execute
 	autoAgent      bool
@@ -213,6 +214,11 @@ func (g *gateway) modeFor(id, action, user string, byAgent bool) error {
 }
 
 func (g *gateway) run(ctx context.Context, id, check, actor string) (job, error) {
+	done, err := g.gate.enter()
+	if err != nil {
+		return job{}, err
+	}
+	defer done()
 	if err := g.refresh(ctx); err != nil {
 		return job{}, err
 	}

@@ -97,14 +97,16 @@ func TestLocalUpdateRollback(t *testing.T) {
 	if err := os.WriteFile(src, []byte("new"), 0700); err != nil {
 		t.Fatal(err)
 	}
+	serveMenuStatus(t, s, sys.pid, &application{gateway: fixtureGateway()})
 	sys.deny = "--user restart"
-	if s.upgrade(serviceState{active: "active"}, src) == nil {
+	if s.upgrade(serviceState{active: "active", pid: sys.pid}, src) == nil || !strings.Contains(strings.Join(sys.calls, " "), "--user restart") {
 		t.Fatal("restart failure ignored")
 	}
 	if b, err := os.ReadFile(s.exe); err != nil || string(b) != "executable" {
 		t.Fatal(string(b), err)
 	}
 	// Stopped upgrade must verify the new binary before deleting backup.
+	sys.stopped = true
 	sys.deny = "-version"
 	if s.upgrade(serviceState{active: "inactive"}, src) == nil {
 		t.Fatal("stopped upgrade accepted unverified binary")
@@ -310,6 +312,7 @@ func TestOnlineUpdateVerificationAndRollback(t *testing.T) {
 	}
 
 	type scenario struct {
+		busy            bool
 		name            string
 		failFirstStart  bool
 		postRestartSt   string // "active", "failed"
@@ -321,6 +324,7 @@ func TestOnlineUpdateVerificationAndRollback(t *testing.T) {
 		wantExe         string
 	}
 	cases := []scenario{
+		{name: "busy_manager", busy: true, wantErr: true, wantErrContains: "终端会话", wantExe: "executable"},
 		{
 			name:          "success_target_version",
 			postRestartSt: "active",
@@ -386,6 +390,7 @@ func TestOnlineUpdateVerificationAndRollback(t *testing.T) {
 			currentPID := 100
 			servedVersion := "v0.2.0"
 			restarts := 0
+			statusRequests := 0
 			ownerToken := "owner-secret"
 
 			var srv *httptest.Server
@@ -465,7 +470,11 @@ func TestOnlineUpdateVerificationAndRollback(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				switch q.Action {
 				case "status":
-					json.NewEncoder(w).Encode(setup{Version: ver})
+					mu.Lock()
+					statusRequests++
+					busy := tc.busy && statusRequests > 1 // task started during download
+					mu.Unlock()
+					json.NewEncoder(w).Encode(setup{Version: ver, UpdateGuard: true, Busy: busy})
 				default:
 					http.Error(w, "service mode forbids direct update", 409)
 				}
@@ -486,7 +495,18 @@ func TestOnlineUpdateVerificationAndRollback(t *testing.T) {
 				t.Fatalf("error %q missing expected %q", err, tc.wantErrContains)
 			}
 
+			if tc.busy && restarts != 0 {
+				t.Fatal("restarted a busy manager")
+			}
 			// Verify executable content matches expected (either upgraded or rolled back).
+			guard, e := os.Stat(svc.exe + ".guard")
+			if e != nil {
+				t.Fatal(e)
+			}
+			current, e := os.Stat(svc.exe)
+			if e != nil || !os.SameFile(guard, current) {
+				t.Fatalf("guard must track the confirmed executable: %v", e)
+			}
 			if b, err := os.ReadFile(svc.exe); err != nil || string(b) != tc.wantExe {
 				t.Fatalf("exe content = %q (err=%v), want %q", b, err, tc.wantExe)
 			}
@@ -534,17 +554,15 @@ func TestUpgradeRestoreFailureReportsBackupPath(t *testing.T) {
 	}
 	sys.deny = "--user restart"
 	var backupPath string
-	err := s.swapAndVerifyWithRestore(
-		serviceState{active: "active", pid: 42},
-		"v0.2.0",
-		"v0.3.0",
-		func() error {
-			tmp := filepath.Join(filepath.Dir(s.exe), ".broken-new")
-			if err := os.WriteFile(tmp, []byte("broken-new"), 0700); err != nil {
-				return err
-			}
-			return os.Rename(tmp, s.exe)
-		},
+	tmp := filepath.Join(filepath.Dir(s.exe), ".broken-new")
+	if err := os.WriteFile(tmp, []byte("broken-new"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := stageRollback(s.exe, tmp, "v0.2.0", "v0.3.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.restartPending(serviceState{active: "active", pid: 42}, rec,
 		func(from, _ string) error {
 			backupPath = from
 			return errors.New("injected restore error")

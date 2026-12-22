@@ -39,6 +39,8 @@ type setup struct {
 	DefaultName    string   `json:"defaultName"`
 	Version        string   `json:"version"`
 	Repo           string   `json:"repo"`
+	UpdateGuard    bool     `json:"updateGuard,omitempty"`
+	Busy           bool     `json:"busy,omitempty"`
 	ConfirmStartup bool     `json:"confirmStartup,omitempty"`
 	Paired         []Device `json:"paired"`
 	ManagerQuality *quality `json:"managerQuality,omitempty"`
@@ -130,6 +132,10 @@ func (a *application) selectMode(p profile) error {
 		}
 	}
 	a.stop()
+	var gate workGate
+	if a.serviceMode {
+		gate = serviceGate(a.dir)
+	}
 	switch p.Role {
 	case "":
 	case "external":
@@ -140,7 +146,7 @@ func (a *application) selectMode(p profile) error {
 		if err != nil {
 			return fmt.Errorf("无法启动内置组网：%w", err)
 		}
-		l, err := newLink(p, m, filepath.Join(dir, "pairings.json"))
+		l, err := newLink(p, m, filepath.Join(dir, "pairings.json"), gate)
 		if err != nil {
 			m.close()
 			return fmt.Errorf("无法启动组网服务：%w", err)
@@ -153,6 +159,9 @@ func (a *application) selectMode(p profile) error {
 			a.gateway.execute = l.execute
 			a.gateway.probe = l.probe
 		}
+	}
+	if a.gateway != nil {
+		a.gateway.gate = gate
 	}
 	a.active = p
 	if p.Role == "external" {
@@ -168,6 +177,13 @@ func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 	result := setup{DefaultName: defaultName(), Version: appVersion, Repo: releaseRepo, Paired: []Device{}}
 	result.ConfirmStartup = q.Action == "status" && a.onReady != nil
 	if q.Action == "choose" {
+		if a.serviceMode {
+			release, err := serviceGate(a.dir).enter()
+			if err != nil {
+				return result, err
+			}
+			defer release()
+		}
 		if err := a.selectMode(q.profile); err != nil {
 			return result, err
 		}
@@ -176,6 +192,14 @@ func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 	result.profile = a.active
 	result.Message = a.notice
 	l, g := a.node, a.gateway
+	if a.serviceMode && q.Action == "status" {
+		result.UpdateGuard = true
+		if g != nil {
+			g.mu.Lock()
+			result.Busy = len(g.running) != 0
+			g.mu.Unlock()
+		}
+	}
 	// Keep the selected network alive until both sides have saved the pairing.
 	switch q.Action {
 	case "pair", "forget", "issue", "cancel":

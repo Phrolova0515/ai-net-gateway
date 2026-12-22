@@ -45,7 +45,7 @@ func testNetwork(t *testing.T, managed bool) (context.Context, *testcontrol.Serv
 		if err != nil {
 			t.Fatal(err)
 		}
-		node, err := newLink(p, m, filepath.Join(dir, "paired.json"))
+		node, err := newLink(p, m, filepath.Join(dir, "paired.json"), "")
 		if err != nil {
 			m.close()
 			t.Fatal(err)

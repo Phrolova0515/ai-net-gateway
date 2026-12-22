@@ -193,6 +193,7 @@ const (
 )
 
 type link struct {
+	gate workGate
 	profile
 	mesh          mesh
 	path          string
@@ -212,8 +213,9 @@ type link struct {
 	cancel        context.CancelFunc
 }
 
-func newLink(p profile, m *tailnet, path string) (*link, error) {
+func newLink(p profile, m *tailnet, path string, gate workGate) (*link, error) {
 	l := &link{
+		gate:     gate,
 		profile:  p,
 		mesh:     m,
 		probe:    networkProbe(m.local),
@@ -484,6 +486,12 @@ func (l *link) peerRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "设备未授权", 403)
 		return
 	}
+	done, err := l.gate.enter()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	defer done()
 	if l.checkSem != nil {
 		select {
 		case l.checkSem <- struct{}{}:

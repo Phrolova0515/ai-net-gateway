@@ -165,19 +165,49 @@ func (m *consoleMenu) diagnose(st serviceState, p profile) error {
 
 var linuxUpdater = releaseUpdater
 
-func (m *consoleMenu) update(st serviceState) error {
-	c, err := m.service.session(st)
+func (s userService) updateStatus(st serviceState) (setup, error) {
+	c, err := s.session(st)
 	if err != nil {
-		return err
+		return setup{}, err
 	}
 	d, err := c.status()
+	if err != nil {
+		return setup{}, err
+	}
+	if d.Busy {
+		return setup{}, errors.New("请先结束运行中的任务和终端会话后再更新")
+	}
+	if !d.UpdateGuard {
+		return setup{}, errors.New("旧服务不支持更新互斥，请确认空闲后用菜单 6 停止，再用新版程序的菜单 9 本地更新")
+	}
+	if d.Version == "" {
+		return setup{}, errors.New("无法确认当前服务版本")
+	}
+	return d, nil
+}
+
+// Device-side SSH forwarding holds a shared lock, outside the manager's job list.
+// Don't keep the exclusive lock while waiting for input or downloading.
+func (s userService) preflightUpdate(st serviceState) (setup, error) {
+	d, err := s.updateStatus(st)
+	if err != nil {
+		return setup{}, err
+	}
+	release, err := serviceGate(s.dir).acquire(true)
+	if err != nil {
+		return setup{}, err
+	}
+	release()
+	return d, nil
+}
+
+func (m *consoleMenu) update(st serviceState) error {
+	d, err := m.service.preflightUpdate(st)
 	if err != nil {
 		return err
 	}
 	u := linuxUpdater()
-	if d.Version != "" {
-		u.current = d.Version
-	}
+	u.current = d.Version
 	checkCtx, cancelCheck := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancelCheck()
 	info, err := u.check(checkCtx)
@@ -192,10 +222,10 @@ func (m *consoleMenu) update(st serviceState) error {
 	if err != nil || answer == "0" {
 		return err
 	}
-	return m.service.swapAndVerify(st, info.Current, info.Latest, func() error {
+	return m.service.swapAndVerify(st, info.Current, info.Latest, func(target string) error {
 		applyCtx, cancelApply := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancelApply()
-		installed, err := u.apply(applyCtx, info.Selection, m.service.exe)
+		installed, err := u.apply(applyCtx, info.Selection, target)
 		if err != nil {
 			return err
 		}
