@@ -427,27 +427,31 @@ func changeShellRC(path string, install bool) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-func isAINetTarget(target, exe string) bool {
-	cleanTarget := filepath.Clean(target)
-	cleanExe := filepath.Clean(exe)
-	if cleanTarget == cleanExe {
-		return true
+// Keep the raw target for display and rollback. Resolve the link itself so
+// relative targets (including chained links) use the link's directory.
+func (e macEnv) inspectCLILink() (target string, current, owned bool) {
+	cmd := e.cliPath()
+	target, err := os.Readlink(cmd)
+	if err != nil {
+		return cmd, false, false
 	}
-	app := macInstallTarget(cleanTarget)
-	if app == cleanTarget {
-		return false
+	resolved, err := filepath.EvalSymlinks(cmd)
+	if err != nil {
+		return target, false, false
 	}
-	plistData, err := os.ReadFile(filepath.Join(app, macPlist))
-	if err == nil {
-		kv, parseErr := parsePlistStrings(plistData)
-		return parseErr == nil && kv["CFBundleIdentifier"] == macBundleID
+	if exe, err := filepath.EvalSymlinks(e.exe); err == nil && resolved == exe {
+		return target, true, true
 	}
-	if os.IsNotExist(err) && filepath.Base(app) == "AI Net.app" {
-		if _, appErr := os.Lstat(app); os.IsNotExist(appErr) {
-			return true
-		}
+	app := macInstallTarget(resolved)
+	if app == resolved {
+		return target, false, false
 	}
-	return false
+	data, err := os.ReadFile(filepath.Join(app, macPlist))
+	if err != nil {
+		return target, false, false
+	}
+	kv, err := parsePlistStrings(data)
+	return target, false, err == nil && kv["CFBundleIdentifier"] == macBundleID
 }
 
 func replaceSymlinkExclusive(target, linkPath string) error {
@@ -478,11 +482,6 @@ func replaceSymlinkExclusive(target, linkPath string) error {
 	return nil
 }
 
-func (e macEnv) cliLinked() bool {
-	target, err := os.Readlink(e.cliPath())
-	return err == nil && filepath.Clean(target) == filepath.Clean(e.exe)
-}
-
 func (e macEnv) cliState() (state, target string) {
 	cmd := e.cliPath()
 	look := e.lookPath
@@ -494,11 +493,11 @@ func (e macEnv) cliState() (state, target string) {
 		if st.Mode()&os.ModeSymlink == 0 {
 			return "conflict", cmd
 		}
-		linkTarget, rErr := os.Readlink(cmd)
-		if rErr != nil || !isAINetTarget(linkTarget, e.exe) {
+		linkTarget, current, owned := e.inspectCLILink()
+		if !owned {
 			return "conflict", linkTarget
 		}
-		if filepath.Clean(linkTarget) != filepath.Clean(e.exe) {
+		if !current {
 			return "stale", linkTarget
 		}
 		if other, lErr := look("ainet"); (lErr == nil || errors.Is(lErr, exec.ErrDot)) && other != cmd && other != e.exe {
@@ -560,18 +559,17 @@ func (e macEnv) installCLI() error {
 		return fmt.Errorf("PATH 中已存在同名命令 %s，保留原命令", other)
 	}
 	// Pre-validate existing command path and all shell RC files before making any mutation.
-	var prevLinkExisted bool
+	var current bool
 	var prevLinkTarget string
 	if st, err := os.Lstat(cmd); err == nil {
 		if st.Mode()&os.ModeSymlink == 0 {
 			return fmt.Errorf("已存在非符号链接文件 %s，未覆盖", cmd)
 		}
-		target, err := os.Readlink(cmd)
-		if err != nil || !isAINetTarget(target, e.exe) {
-			return fmt.Errorf("已存在指向其他程序的命令 %s，未覆盖", cmd)
+		var owned bool
+		prevLinkTarget, current, owned = e.inspectCLILink()
+		if !owned {
+			return fmt.Errorf("无法确认命令链接 %s 的归属，未覆盖", cmd)
 		}
-		prevLinkExisted = true
-		prevLinkTarget = target
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -590,26 +588,21 @@ func (e macEnv) installCLI() error {
 		return fmt.Errorf("命令目录不是普通目录：%s", dir)
 	}
 
-	linkChanged := false
-	if prevLinkExisted {
-		if filepath.Clean(prevLinkTarget) != filepath.Clean(e.exe) {
-			if err := replaceSymlinkExclusive(e.exe, cmd); err != nil {
-				return err
-			}
-			linkChanged = true
-		}
-	} else {
+	if prevLinkTarget == "" {
 		if err := os.Symlink(e.exe, cmd); err != nil {
 			return err
 		}
-		linkChanged = true
+	} else if !current {
+		if err := replaceSymlinkExclusive(e.exe, cmd); err != nil {
+			return err
+		}
 	}
 
 	rollbackLink := func() {
-		if !linkChanged {
+		if current {
 			return
 		}
-		if prevLinkExisted {
+		if prevLinkTarget != "" {
 			_ = replaceSymlinkExclusive(prevLinkTarget, cmd)
 		} else {
 			_ = os.Remove(cmd)
@@ -643,9 +636,8 @@ func (e macEnv) removeCLI() error {
 		if st.Mode()&os.ModeSymlink == 0 {
 			return fmt.Errorf("保留非符号链接文件：%s", cmd)
 		}
-		target, err := os.Readlink(cmd)
-		if err != nil || !isAINetTarget(target, e.exe) {
-			return fmt.Errorf("保留指向其他程序的命令：%s", cmd)
+		if _, _, owned := e.inspectCLILink(); !owned {
+			return fmt.Errorf("无法确认命令链接 %s 的归属，未移除", cmd)
 		}
 		if err := os.Remove(cmd); err != nil {
 			return err
@@ -701,6 +693,9 @@ func skillStateAt(home string) string {
 		return "custom"
 	}
 	if bytes.Equal(data, embeddedSkill) {
+		if !skillReceiptMatches(home, data) {
+			return "incomplete"
+		}
 		return "installed"
 	}
 	if skillReceiptMatches(home, data) {
@@ -721,7 +716,15 @@ func installSkillAt(home string) (string, error) {
 	if st, err := os.Lstat(dir); err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("Skill 目录不是普通目录：%s", dir)
 	}
-	receipt := []byte(sha256Hex(embeddedSkill) + "\n")
+	receiptPath := skillReceiptPath(home)
+	if st, err := os.Lstat(receiptPath); err == nil {
+		if !st.Mode().IsRegular() {
+			return "", fmt.Errorf("Skill 校验记录路径被占用，请检查 %s", receiptPath)
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	current := false
 	if st, err := os.Lstat(dst); err == nil {
 		if !st.Mode().IsRegular() {
 			return "", fmt.Errorf("保留非普通 Skill 文件：%s", dst)
@@ -730,21 +733,25 @@ func installSkillAt(home string) (string, error) {
 		if rErr != nil {
 			return "", rErr
 		}
-		if bytes.Equal(existing, embeddedSkill) {
-			_ = writeAtomicFile(skillReceiptPath(home), receipt, 0644, ".ainet-receipt-*")
+		current = bytes.Equal(existing, embeddedSkill)
+		managed := skillReceiptMatches(home, existing)
+		if current && managed {
 			return dst, nil
 		}
-		if !skillReceiptMatches(home, existing) {
+		if !current && !managed {
 			return "", fmt.Errorf("检测到自定义 Skill 文件 %s，已保留原内容未覆盖", dst)
 		}
 	} else if !os.IsNotExist(err) {
 		return "", err
 	}
-	if err := writeAtomicFile(dst, embeddedSkill, 0644, ".ainet-skill-*"); err != nil {
-		return "", err
+	if !current {
+		if err := writeAtomicFile(dst, embeddedSkill, 0644, ".ainet-skill-*"); err != nil {
+			return "", err
+		}
 	}
-	if err := writeAtomicFile(skillReceiptPath(home), receipt, 0644, ".ainet-receipt-*"); err != nil {
-		return "", err
+	receipt := []byte(sha256Hex(embeddedSkill) + "\n")
+	if err := writeAtomicFile(receiptPath, receipt, 0644, ".ainet-receipt-*"); err != nil {
+		return "", fmt.Errorf("Skill 校验记录写入失败，请重试修复：%w", err)
 	}
 	return dst, nil
 }

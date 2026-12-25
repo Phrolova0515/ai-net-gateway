@@ -261,6 +261,100 @@ func TestMacCLILifecycleAndConflict(t *testing.T) {
 	}
 }
 
+func TestMacCLIRelativeTarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("macOS CLI uses POSIX symlinks")
+	}
+	for _, tc := range []struct{ name, id, state string }{
+		{"foreign", "com.example.foreign", "conflict"},
+		{"dangling", "", "conflict"},
+		{"current", macBundleID, "incomplete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Chdir(home)
+			app := filepath.Join(home, ".local", "apps", "AI Net.app")
+			relative := filepath.Join("..", "apps", "AI Net.app", macExecutable)
+			env := macEnv{home: home, lookPath: func(string) (string, error) { return "", exec.ErrNotFound }}
+			env.exe = writeFakeMacBundle(t, filepath.Join(home, "Applications", "AI Net.app"), macBundleID)
+			if tc.id != "" {
+				exe := writeFakeMacBundle(t, app, tc.id)
+				if tc.id == macBundleID {
+					env.exe = exe
+				}
+			}
+			cmd := env.cliPath()
+			if err := os.MkdirAll(filepath.Dir(cmd), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(relative, cmd); err != nil {
+				t.Fatal(err)
+			}
+			if state, _ := env.cliState(); state != tc.state {
+				t.Errorf("state = %q, want %q", state, tc.state)
+			}
+			managed := tc.id == macBundleID
+			if err := env.installCLI(); (err == nil) != managed {
+				t.Errorf("installCLI: managed=%t err=%v", managed, err)
+			}
+			checkLink := func() {
+				t.Helper()
+				if got, err := os.Readlink(cmd); err != nil || got != relative {
+					t.Errorf("relative link changed: target=%q err=%v", got, err)
+				}
+			}
+			checkLink()
+			if managed && !env.status().CLIInstalled {
+				t.Error("current relative link should be installed")
+			}
+			if err := env.removeCLI(); (err == nil) != managed {
+				t.Errorf("removeCLI: managed=%t err=%v", managed, err)
+			}
+			if !managed {
+				checkLink()
+			}
+		})
+	}
+}
+
+func TestSkillReceiptRepair(t *testing.T) {
+	home := t.TempDir()
+	dst, receipt := skillTargetPath(home), skillReceiptPath(home)
+	if err := os.MkdirAll(receipt, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installSkillAt(home); err == nil {
+		t.Fatal("install succeeded with a directory at the receipt path")
+	}
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		t.Fatalf("receipt conflict must be detected before writing SKILL.md: %v", err)
+	}
+	// Simulate a partial install left by an earlier version.
+	if err := os.WriteFile(dst, embeddedSkill, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installSkillAt(home); err == nil {
+		t.Error("retry ignored receipt write failure")
+	}
+	if state := skillStateAt(home); state != "incomplete" || skillInstalledAt(home) {
+		t.Errorf("incomplete install reported as %q", state)
+	}
+	if err := os.Remove(receipt); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installSkillAt(home); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(dst)
+	if err != nil || !os.SameFile(before, after) || !skillReceiptMatches(home, embeddedSkill) || !skillInstalledAt(home) {
+		t.Fatalf("expected repair of receipt only: %v", err)
+	}
+}
+
 func TestInstallSkillCrossPlatform(t *testing.T) {
 	home := t.TempDir()
 	if skillInstalledAt(home) || skillStateAt(home) != "missing" {

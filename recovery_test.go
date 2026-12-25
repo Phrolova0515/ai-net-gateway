@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -75,12 +76,12 @@ func TestRecoveryOnWakeSleepJumpAndReconnect(t *testing.T) {
 	var pings atomic.Int32
 	var recovers atomic.Int32
 	l := &link{
-		profile:  profile{Role: "device", Name: "rm10", Control: "https://hs.example.test"},
-		mesh:     m,
-		paired:   map[string]Device{},
-		ctx:      ctx,
-		cancel:   cancel,
-		wakeCh:   make(chan string, 1),
+		profile: profile{Role: "device", Name: "rm10", Control: "https://hs.example.test"},
+		mesh:    m,
+		paired:  map[string]Device{},
+		ctx:     ctx,
+		cancel:  cancel,
+		wakeCh:  make(chan string, 1),
 		pingPeer: func(_ context.Context, ip netip.Addr) error {
 			if ip.String() == mgr.IP {
 				pings.Add(1)
@@ -211,6 +212,82 @@ func TestManagerRecoveryPreservesManualLockAndRefreshesSamples(t *testing.T) {
 	}
 	if _, err := g.run(t.Context(), "jetson", "system", "Agent"); err == nil {
 		t.Fatal("revoked status lost after wake recovery")
+	}
+}
+
+func TestRecoveryLinkEventsAndPolling(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		onlineBeforeSleep bool
+		delay             time.Duration
+	}{
+		{"offline-at-wake", true, time.Second},
+		{"link-before-poll", false, 9 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mgr := Device{ID: "mgr", IP: "100.64.0.1", Online: true}
+				m := &recoveryStubMesh{
+					stage:    "Running",
+					ip:       "100.64.0.7",
+					peers:    []Device{mgr},
+					managers: map[string]bool{mgr.ID: true},
+				}
+				offline := errors.New("offline")
+				if !tc.onlineBeforeSleep {
+					m.infoErr = offline
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var probes atomic.Int32
+				l := &link{
+					ctx:      ctx,
+					profile:  profile{Role: "device", Control: "https://hs.example.test"},
+					mesh:     m,
+					wakeCh:   make(chan string, 1),
+					pingPeer: func(context.Context, netip.Addr) error { probes.Add(1); return nil },
+				}
+				go l.watchRecovery(10*time.Second, 15*time.Second, 2*time.Second, time.Now)
+				synctest.Wait()
+				if tc.onlineBeforeSleep {
+					m.infoErr = offline
+					l.triggerRecovery("system-wake")
+					synctest.Wait()
+				}
+				time.Sleep(tc.delay)
+				m.infoErr = nil
+				m.linkCallback()
+				synctest.Wait()
+				if got := probes.Load(); got != 1 {
+					t.Errorf("online event: got %d probes, want 1", got)
+				}
+				time.Sleep(22 * time.Second)
+				synctest.Wait()
+				if got := probes.Load(); got != 1 {
+					t.Errorf("after polling: got %d probes, want 1, reasons=%v", got, m.rebinds)
+				}
+
+				// A second real transition inside the debounce window should
+				// run at the deadline, without waiting for the next 10s poll.
+				l.triggerRecovery("system-wake")
+				synctest.Wait()
+				m.infoErr = offline
+				m.linkCallback()
+				synctest.Wait()
+				time.Sleep(time.Second)
+				m.infoErr = nil
+				m.linkCallback()
+				synctest.Wait()
+				if got := probes.Load(); got != 2 {
+					t.Fatalf("during debounce: got %d probes, want 2", got)
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if got := probes.Load(); got != 3 {
+					t.Fatalf("at debounce deadline: got %d probes, want 3", got)
+				}
+			})
+		})
 	}
 }
 

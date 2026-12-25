@@ -154,7 +154,7 @@ func (l *link) watchRecovery(tickInterval, sleepThreshold, debounce time.Duratio
 	lastWall := now().Round(0)
 	var lastRecover time.Time
 	lastRecoverReady := false
-	pendingReconnect := false
+	var retry <-chan time.Time
 
 	checkReady := func() bool {
 		checkCtx, cancel := context.WithTimeout(l.ctx, 4*time.Second)
@@ -164,48 +164,46 @@ func (l *link) watchRecovery(tickInterval, sleepThreshold, debounce time.Duratio
 	}
 	wasReady := checkReady()
 
-	runRecover := func(reason string, currentlyReady bool) bool {
-		current := now()
-		bypass := reason == "reconnect" && !lastRecoverReady
-		if !bypass && !lastRecover.IsZero() && debounce > 0 && current.Sub(lastRecover) < debounce {
-			return false
-		}
-		lastRecover = current
-		lastRecoverReady = currentlyReady
-		rCtx, cancel := context.WithTimeout(l.ctx, 10*time.Second)
-		l.recover(rCtx, reason)
-		cancel()
-		return true
-	}
-
 	for {
+		var reason string
 		select {
 		case <-l.ctx.Done():
 			return
-		case reason := <-l.wakeCh:
-			lastWall = now().Round(0)
-			runRecover(reason, wasReady)
+		case reason = <-l.wakeCh:
 		case <-tick.C:
-			wall := now().Round(0)
-			jumped := wall.Sub(lastWall) > tickInterval+sleepThreshold
-			lastWall = wall
-			if jumped {
-				runRecover("sleep-wake", wasReady)
-			}
-
-			ready := checkReady()
-			if !wasReady && ready {
-				pendingReconnect = true
-			}
-			if !ready {
-				pendingReconnect = false
-			}
-			if pendingReconnect && ready {
-				if runRecover("reconnect", true) {
-					pendingReconnect = false
-				}
-			}
-			wasReady = ready
+		case <-retry:
 		}
+		wall := now().Round(0)
+		if reason == "" && wall.Sub(lastWall) > tickInterval+sleepThreshold {
+			reason = "sleep-wake"
+		}
+		lastWall = wall
+
+		// Events and polls consume the same transition. A wake while offline
+		// cannot satisfy the first recovery after the network becomes ready.
+		ready := checkReady()
+		reconnect := ready && (!wasReady || retry != nil)
+		wasReady = ready
+		retry = nil
+		if reconnect {
+			reason = "reconnect"
+		}
+		if reason == "" {
+			continue
+		}
+		current := now()
+		if !lastRecover.IsZero() && debounce > 0 && (!reconnect || lastRecoverReady) {
+			if remaining := debounce - current.Sub(lastRecover); remaining > 0 {
+				if reconnect {
+					retry = time.After(remaining)
+				}
+				continue
+			}
+		}
+		lastRecover = current
+		lastRecoverReady = ready
+		rCtx, cancel := context.WithTimeout(l.ctx, 10*time.Second)
+		l.recover(rCtx, reason)
+		cancel()
 	}
 }

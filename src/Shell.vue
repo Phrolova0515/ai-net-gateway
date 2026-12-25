@@ -39,7 +39,7 @@ type MacTools = {
   cliInPath: boolean
   cliPath: string
   skillInstalled: boolean
-  skillState?: 'missing' | 'installed' | 'outdated' | 'custom'
+  skillState?: 'missing' | 'installed' | 'incomplete' | 'outdated' | 'custom'
   skillPath: string
   appPath: string
 }
@@ -309,37 +309,37 @@ onUnmounted(() => clearInterval(timer))
   <div v-if="error || data?.message" class="alert top-alert" role="alert">
     {{ error || data?.message }}<button v-if="error" @click="error = ''"><X /></button>
   </div>
-  <App
-    v-if="hasConsole"
-    v-show="!editing"
-    :key="consoleSession"
-    :hidden="editing"
-    :embedded="data?.role === 'manager'"
-    :managed="!!data?.managed"
-    :paired="data?.paired.map((d) => d.id).join(',') || ''"
-    @forget="forget"
-  >
-    <button
-      class="icon-toggle"
-      :aria-label="theme === 'dark' ? '切换浅色外观' : '切换深色外观'"
-      :title="theme === 'dark' ? '切换浅色外观' : '切换深色外观'"
-      @click="toggleTheme"
+  <div v-if="hasConsole" v-show="!editing">
+    <App
+      :key="consoleSession"
+      :hidden="editing"
+      :embedded="data?.role === 'manager'"
+      :managed="!!data?.managed"
+      :paired="data?.paired.map((d) => d.id).join(',') || ''"
+      @forget="forget"
     >
-      <Sun v-if="theme === 'dark'" /><Moon v-else />
-    </button>
-    <button v-if="data?.mac" class="mac-tools-trigger" @click="openMacSheet">
-      <Terminal />Mac 集成
-    </button>
-    <button class="update-trigger" :class="{ hasNew: updateInfo?.available }" @click="openUpdateSheet">
-      <Download />{{ updateLabel }}<i v-if="updateInfo?.available" />
-    </button>
-    <button class="mode-settings" @click="settings"><Settings2 />切换模式</button>
-    <template #pair v-if="data?.role === 'manager' && !data.managed"
-      ><button class="primary add" :disabled="pending" @click="update('issue')">
-        <Plus />配对设备
-      </button></template
-    >
-  </App>
+      <button
+        class="icon-toggle"
+        :aria-label="theme === 'dark' ? '切换浅色外观' : '切换深色外观'"
+        :title="theme === 'dark' ? '切换浅色外观' : '切换深色外观'"
+        @click="toggleTheme"
+      >
+        <Sun v-if="theme === 'dark'" /><Moon v-else />
+      </button>
+      <button v-if="data?.mac" class="mac-tools-trigger" @click="openMacSheet">
+        <Terminal />Mac 集成
+      </button>
+      <button class="update-trigger" :class="{ hasNew: updateInfo?.available }" @click="openUpdateSheet">
+        <Download />{{ updateLabel }}<i v-if="updateInfo?.available" />
+      </button>
+      <button class="mode-settings" @click="settings"><Settings2 />切换模式</button>
+      <template #pair v-if="data?.role === 'manager' && !data.managed"
+        ><button class="primary add" :disabled="pending" @click="update('issue')">
+          <Plus />配对设备
+        </button></template
+      >
+    </App>
+  </div>
   <div v-if="!hasConsole || editing" class="welcome">
     <header class="welcome-header">
       <div class="wrap bar">
@@ -732,7 +732,7 @@ onUnmounted(() => clearInterval(timer))
             命令链接存在，但 Shell PATH 配置不完整，请修复配置或移除
           </small>
           <small v-else-if="data.mac.cliState === 'conflict'">
-            检测到非 AI Net 管理的同名命令或配置，已保留原文件未覆盖
+            无法确认命令归属，已保留原文件。请检查 {{ data.mac.cliTarget || data.mac.cliPath }}
           </small>
           <small v-else>
             {{
@@ -780,23 +780,21 @@ onUnmounted(() => clearInterval(timer))
           <small v-else-if="data.mac.skillState === 'outdated'">
             检测到旧版内置 Skill，可安全更新至最新版本
           </small>
+          <small v-else-if="data.mac.skillState === 'incomplete'">
+            Skill 内容已是最新，请修复校验记录以便后续更新
+          </small>
           <small v-else>{{ data.mac.skillPath }}</small>
         </div>
         <div class="mac-item-actions">
           <button
             class="outline"
             :disabled="!!macBusy || data.mac.skillState === 'custom'"
-            @click="runMacAction('mac-install-skill', '已安装最新 ainet-gateway Skill')"
+            @click="runMacAction('mac-install-skill', '已校验最新 ainet-gateway Skill')"
           >
-            {{
-              data.mac.skillState === 'custom'
-                ? '自定义已保留'
-                : data.mac.skillState === 'outdated'
-                  ? '更新 Skill'
-                  : data.mac.skillInstalled
-                    ? '已安装 · 校验'
-                    : '一键安装'
-            }}
+            <template v-if="data.mac.skillState === 'custom'">自定义已保留</template>
+            <template v-else-if="data.mac.skillState === 'outdated'">更新 Skill</template>
+            <template v-else-if="data.mac.skillState === 'incomplete'">修复校验</template>
+            <template v-else>{{ data.mac.skillInstalled ? '已安装 · 校验' : '一键安装' }}</template>
           </button>
         </div>
       </div>
