@@ -153,18 +153,29 @@ func (l *link) watchRecovery(tickInterval, sleepThreshold, debounce time.Duratio
 
 	lastWall := now().Round(0)
 	var lastRecover time.Time
-	seenInitial := false
-	wasReady := false
+	lastRecoverReady := false
+	pendingReconnect := false
 
-	runRecover := func(reason string) {
+	checkReady := func() bool {
+		checkCtx, cancel := context.WithTimeout(l.ctx, 4*time.Second)
+		n, _, err := l.mesh.info(checkCtx)
+		cancel()
+		return err == nil && n.Stage == "Running" && n.IP != ""
+	}
+	wasReady := checkReady()
+
+	runRecover := func(reason string, currentlyReady bool) bool {
 		current := now()
-		if !lastRecover.IsZero() && debounce > 0 && current.Sub(lastRecover) < debounce {
-			return
+		bypass := reason == "reconnect" && !lastRecoverReady
+		if !bypass && !lastRecover.IsZero() && debounce > 0 && current.Sub(lastRecover) < debounce {
+			return false
 		}
 		lastRecover = current
+		lastRecoverReady = currentlyReady
 		rCtx, cancel := context.WithTimeout(l.ctx, 10*time.Second)
 		l.recover(rCtx, reason)
 		cancel()
+		return true
 	}
 
 	for {
@@ -173,23 +184,27 @@ func (l *link) watchRecovery(tickInterval, sleepThreshold, debounce time.Duratio
 			return
 		case reason := <-l.wakeCh:
 			lastWall = now().Round(0)
-			runRecover(reason)
+			runRecover(reason, wasReady)
 		case <-tick.C:
 			wall := now().Round(0)
 			jumped := wall.Sub(lastWall) > tickInterval+sleepThreshold
 			lastWall = wall
 			if jumped {
-				runRecover("sleep-wake")
+				runRecover("sleep-wake", wasReady)
 			}
 
-			checkCtx, cancel := context.WithTimeout(l.ctx, 4*time.Second)
-			n, _, err := l.mesh.info(checkCtx)
-			cancel()
-			ready := err == nil && n.Stage == "Running" && n.IP != ""
-			if seenInitial && !wasReady && ready {
-				runRecover("reconnect")
+			ready := checkReady()
+			if !wasReady && ready {
+				pendingReconnect = true
 			}
-			seenInitial = true
+			if !ready {
+				pendingReconnect = false
+			}
+			if pendingReconnect && ready {
+				if runRecover("reconnect", true) {
+					pendingReconnect = false
+				}
+			}
 			wasReady = ready
 		}
 	}

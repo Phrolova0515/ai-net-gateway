@@ -799,6 +799,15 @@ dialog > .primary {
 .term-dock-item.minimized {
   opacity: 0.72;
 }
+.term-dock-item.active {
+  border-color: var(--blue);
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+.term-window.active {
+  border-color: rgba(10, 132, 255, 0.55);
+  box-shadow: 0 28px 68px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(10, 132, 255, 0.35);
+}
 .term-dock-item:hover,
 .term-dock-tile:hover {
   background: var(--hover-strong);
@@ -851,6 +860,12 @@ dialog > .primary {
   font-size: 12px;
   color: var(--muted);
   word-break: break-all;
+}
+.mac-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 @media (max-width: 850px) {
   .tools .help-button {

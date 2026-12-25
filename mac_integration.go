@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +23,7 @@ var embeddedSkill []byte
 const (
 	macLaunchAgentLabel  = "local.ainet.desktop"
 	macLaunchAgentMarker = "<!-- Managed by AI Net -->"
+	skillReceiptName     = ".ainet-managed.sha256"
 	macPathBlock         = `
 # AI Net: ainet
 case ":$PATH:" in
@@ -30,13 +35,18 @@ esac
 )
 
 type macTools struct {
-	Autostart      bool   `json:"autostart"`
-	CLIInstalled   bool   `json:"cliInstalled"`
-	CLIInPath      bool   `json:"cliInPath"`
-	CLIPath        string `json:"cliPath"`
-	SkillInstalled bool   `json:"skillInstalled"`
-	SkillPath      string `json:"skillPath"`
-	AppPath        string `json:"appPath"`
+	Autostart       bool   `json:"autostart"`
+	AutostartState  string `json:"autostartState"`
+	AutostartTarget string `json:"autostartTarget,omitempty"`
+	CLIInstalled    bool   `json:"cliInstalled"`
+	CLIState        string `json:"cliState"`
+	CLITarget       string `json:"cliTarget,omitempty"`
+	CLIInPath       bool   `json:"cliInPath"`
+	CLIPath         string `json:"cliPath"`
+	SkillInstalled  bool   `json:"skillInstalled"`
+	SkillState      string `json:"skillState"`
+	SkillPath       string `json:"skillPath"`
+	AppPath         string `json:"appPath"`
 }
 
 type macEnv struct {
@@ -71,6 +81,15 @@ func (e macEnv) skillPath() string {
 
 func skillTargetPath(home string) string {
 	return filepath.Join(home, ".agents", "skills", "ainet-gateway", "SKILL.md")
+}
+
+func skillReceiptPath(home string) string {
+	return filepath.Join(filepath.Dir(skillTargetPath(home)), skillReceiptName)
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 func xmlEscapeString(s string) (string, error) {
@@ -118,34 +137,111 @@ func (e macEnv) launchAgentPlist() ([]byte, error) {
 }
 
 func isManagedLaunchAgent(data []byte) bool {
-	return bytes.Contains(data, []byte(macLaunchAgentMarker)) &&
-		bytes.Contains(data, []byte("<string>"+macLaunchAgentLabel+"</string>"))
+	if !bytes.Contains(data, []byte(macLaunchAgentMarker)) {
+		return false
+	}
+	kv, err := parsePlistStrings(data)
+	return err == nil && kv["Label"] == macLaunchAgentLabel
 }
 
-func (e macEnv) autostartEnabled() (bool, error) {
+func parseLaunchAgentProgram(data []byte) string {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	inPlist := false
+	dictDepth := 0
+	var pendingKey string
+	inProgramArray := false
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) || err != nil {
+			return ""
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "plist":
+				inPlist = true
+			case "dict":
+				if inPlist {
+					dictDepth++
+				}
+			case "key":
+				if dictDepth == 1 {
+					var k string
+					if dec.DecodeElement(&k, &t) == nil {
+						pendingKey = k
+					}
+				}
+			case "array":
+				if dictDepth == 1 && pendingKey == "ProgramArguments" {
+					inProgramArray = true
+					pendingKey = ""
+				} else if dictDepth == 1 {
+					pendingKey = ""
+				}
+			case "string":
+				if inProgramArray {
+					var v string
+					if dec.DecodeElement(&v, &t) == nil {
+						return v
+					}
+					return ""
+				}
+				if dictDepth == 1 {
+					pendingKey = ""
+				}
+			default:
+				if dictDepth == 1 && !inProgramArray {
+					pendingKey = ""
+				}
+			}
+		case xml.EndElement:
+			switch t.Name.Local {
+			case "array":
+				if inProgramArray {
+					return ""
+				}
+			case "dict":
+				if dictDepth > 0 {
+					dictDepth--
+				}
+			}
+		}
+	}
+}
+
+func (e macEnv) autostartState() (state, target string, err error) {
 	path := e.launchAgentPath()
 	st, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		return false, nil
+		return "disabled", "", nil
 	}
 	if err != nil {
-		return false, err
+		return "conflict", "", err
 	}
 	if !st.Mode().IsRegular() {
-		return false, fmt.Errorf("发现非普通启动项文件：%s", path)
+		return "conflict", "", fmt.Errorf("发现非普通启动项文件：%s", path)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return false, err
+		return "conflict", "", err
 	}
 	if !isManagedLaunchAgent(data) {
-		return false, fmt.Errorf("已存在非 AI Net 管理的启动项：%s", path)
+		return "conflict", "", fmt.Errorf("已存在非 AI Net 管理的启动项：%s", path)
 	}
+	target = parseLaunchAgentProgram(data)
 	want, err := e.launchAgentPlist()
 	if err != nil {
-		return false, err
+		return "stale", target, err
 	}
-	return bytes.Equal(data, want), nil
+	if bytes.Equal(data, want) {
+		return "enabled", target, nil
+	}
+	return "stale", target, nil
+}
+
+func (e macEnv) autostartEnabled() (bool, error) {
+	state, _, err := e.autostartState()
+	return state == "enabled", err
 }
 
 func (e macEnv) enableAutostart() error {
@@ -210,21 +306,61 @@ func (e macEnv) disableAutostart() error {
 }
 
 func (e macEnv) shellRCFiles(all bool) []string {
+	if all {
+		return []string{
+			filepath.Join(e.home, ".zprofile"),
+			filepath.Join(e.home, ".zshrc"),
+			filepath.Join(e.home, ".bash_profile"),
+			filepath.Join(e.home, ".bash_login"),
+			filepath.Join(e.home, ".profile"),
+			filepath.Join(e.home, ".bashrc"),
+		}
+	}
 	files := []string{
 		filepath.Join(e.home, ".zprofile"),
 		filepath.Join(e.home, ".zshrc"),
 	}
-	for _, name := range []string{".bash_profile", ".bashrc"} {
+	// Interactive login bash reads the first existing file among .bash_profile, .bash_login, .profile.
+	bashLogin := filepath.Join(e.home, ".bash_profile")
+	for _, name := range []string{".bash_profile", ".bash_login", ".profile"} {
 		p := filepath.Join(e.home, name)
-		if all {
-			files = append(files, p)
-			continue
-		}
 		if _, err := os.Lstat(p); err == nil {
-			files = append(files, p)
+			bashLogin = p
+			break
 		}
 	}
+	files = append(files, bashLogin, filepath.Join(e.home, ".bashrc"))
 	return files
+}
+
+func validateShellRCForInstall(path string) error {
+	st, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("保留非普通配置文件：%s", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if !bytes.Contains(data, []byte(macPathBlock)) && bytes.Contains(data, []byte("# AI Net: ainet")) {
+		return fmt.Errorf("保留已修改的 AI Net PATH 配置：%s", path)
+	}
+	return nil
+}
+
+func shellRCHasBlock(path string) bool {
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	return err == nil && bytes.Contains(data, []byte(macPathBlock))
 }
 
 func changeShellRC(path string, install bool) error {
@@ -292,16 +428,123 @@ func changeShellRC(path string, install bool) error {
 }
 
 func isAINetTarget(target, exe string) bool {
-	if target == exe {
+	cleanTarget := filepath.Clean(target)
+	cleanExe := filepath.Clean(exe)
+	if cleanTarget == cleanExe {
 		return true
 	}
-	clean := filepath.ToSlash(filepath.Clean(target))
-	return strings.HasSuffix(clean, ".app/Contents/MacOS/ainet")
+	app := macInstallTarget(cleanTarget)
+	if app == cleanTarget {
+		return false
+	}
+	plistData, err := os.ReadFile(filepath.Join(app, macPlist))
+	if err == nil {
+		kv, parseErr := parsePlistStrings(plistData)
+		return parseErr == nil && kv["CFBundleIdentifier"] == macBundleID
+	}
+	if os.IsNotExist(err) && filepath.Base(app) == "AI Net.app" {
+		if _, appErr := os.Lstat(app); os.IsNotExist(appErr) {
+			return true
+		}
+	}
+	return false
+}
+
+func replaceSymlinkExclusive(target, linkPath string) error {
+	dir := filepath.Dir(linkPath)
+	var tmpLink string
+	for range 8 {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return err
+		}
+		candidate := filepath.Join(dir, ".ainet-link-"+hex.EncodeToString(rnd[:]))
+		err := os.Symlink(target, candidate)
+		if err == nil {
+			tmpLink = candidate
+			break
+		}
+		if !os.IsExist(err) {
+			return err
+		}
+	}
+	if tmpLink == "" {
+		return errors.New("无法创建临时符号链接")
+	}
+	if err := os.Rename(tmpLink, linkPath); err != nil {
+		os.Remove(tmpLink)
+		return err
+	}
+	return nil
 }
 
 func (e macEnv) cliLinked() bool {
 	target, err := os.Readlink(e.cliPath())
-	return err == nil && target == e.exe
+	return err == nil && filepath.Clean(target) == filepath.Clean(e.exe)
+}
+
+func (e macEnv) cliState() (state, target string) {
+	cmd := e.cliPath()
+	look := e.lookPath
+	if look == nil {
+		look = exec.LookPath
+	}
+	st, err := os.Lstat(cmd)
+	if err == nil {
+		if st.Mode()&os.ModeSymlink == 0 {
+			return "conflict", cmd
+		}
+		linkTarget, rErr := os.Readlink(cmd)
+		if rErr != nil || !isAINetTarget(linkTarget, e.exe) {
+			return "conflict", linkTarget
+		}
+		if filepath.Clean(linkTarget) != filepath.Clean(e.exe) {
+			return "stale", linkTarget
+		}
+		if other, lErr := look("ainet"); (lErr == nil || errors.Is(lErr, exec.ErrDot)) && other != cmd && other != e.exe {
+			return "conflict", other
+		}
+		for _, rc := range e.shellRCFiles(false) {
+			if !shellRCHasBlock(rc) {
+				return "incomplete", linkTarget
+			}
+		}
+		return "installed", linkTarget
+	}
+	if !os.IsNotExist(err) {
+		return "conflict", cmd
+	}
+	if other, lErr := look("ainet"); (lErr == nil || errors.Is(lErr, exec.ErrDot)) && other != cmd && other != e.exe {
+		return "conflict", other
+	}
+	return "missing", ""
+}
+
+type rcSnapshot struct {
+	path    string
+	existed bool
+	data    []byte
+	mode    os.FileMode
+}
+
+func restoreRCSnapshots(snaps []rcSnapshot) {
+	for i := len(snaps) - 1; i >= 0; i-- {
+		s := snaps[i]
+		if !s.existed {
+			_ = os.Remove(s.path)
+			continue
+		}
+		tmp, err := os.CreateTemp(filepath.Dir(s.path), ".ainet-rc-rb-*")
+		if err != nil {
+			continue
+		}
+		_, wErr := tmp.Write(s.data)
+		if errors.Join(wErr, tmp.Chmod(s.mode), tmp.Close()) == nil {
+			_ = os.Rename(tmp.Name(), s.path)
+		} else {
+			_ = os.Remove(tmp.Name())
+		}
+	}
 }
 
 func (e macEnv) installCLI() error {
@@ -316,10 +559,9 @@ func (e macEnv) installCLI() error {
 	if other, err := look("ainet"); (err == nil || errors.Is(err, exec.ErrDot)) && other != cmd && other != e.exe {
 		return fmt.Errorf("PATH 中已存在同名命令 %s，保留原命令", other)
 	}
-	dir := filepath.Dir(cmd)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
+	// Pre-validate existing command path and all shell RC files before making any mutation.
+	var prevLinkExisted bool
+	var prevLinkTarget string
 	if st, err := os.Lstat(cmd); err == nil {
 		if st.Mode()&os.ModeSymlink == 0 {
 			return fmt.Errorf("已存在非符号链接文件 %s，未覆盖", cmd)
@@ -328,29 +570,71 @@ func (e macEnv) installCLI() error {
 		if err != nil || !isAINetTarget(target, e.exe) {
 			return fmt.Errorf("已存在指向其他程序的命令 %s，未覆盖", cmd)
 		}
-		if target != e.exe {
-			tmpLink := filepath.Join(dir, ".ainet-link-tmp")
-			os.Remove(tmpLink)
-			if err := os.Symlink(e.exe, tmpLink); err != nil {
-				return err
-			}
-			if err := os.Rename(tmpLink, cmd); err != nil {
-				os.Remove(tmpLink)
-				return err
-			}
+		prevLinkExisted = true
+		prevLinkTarget = target
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	rcFiles := e.shellRCFiles(false)
+	for _, rc := range rcFiles {
+		if err := validateShellRCForInstall(rc); err != nil {
+			return err
 		}
-	} else if os.IsNotExist(err) {
+	}
+
+	dir := filepath.Dir(cmd)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	if st, err := os.Lstat(dir); err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("命令目录不是普通目录：%s", dir)
+	}
+
+	linkChanged := false
+	if prevLinkExisted {
+		if filepath.Clean(prevLinkTarget) != filepath.Clean(e.exe) {
+			if err := replaceSymlinkExclusive(e.exe, cmd); err != nil {
+				return err
+			}
+			linkChanged = true
+		}
+	} else {
 		if err := os.Symlink(e.exe, cmd); err != nil {
 			return err
 		}
-	} else {
-		return err
+		linkChanged = true
 	}
-	var result error
-	for _, rc := range e.shellRCFiles(false) {
-		result = errors.Join(result, changeShellRC(rc, true))
+
+	rollbackLink := func() {
+		if !linkChanged {
+			return
+		}
+		if prevLinkExisted {
+			_ = replaceSymlinkExclusive(prevLinkTarget, cmd)
+		} else {
+			_ = os.Remove(cmd)
+		}
 	}
-	return result
+
+	var snapshots []rcSnapshot
+	for _, rc := range rcFiles {
+		var snap rcSnapshot
+		snap.path = rc
+		if st, err := os.Lstat(rc); err == nil && st.Mode().IsRegular() {
+			if data, rErr := os.ReadFile(rc); rErr == nil {
+				snap.existed = true
+				snap.data = data
+				snap.mode = st.Mode().Perm()
+			}
+		}
+		if err := changeShellRC(rc, true); err != nil {
+			restoreRCSnapshots(snapshots)
+			rollbackLink()
+			return err
+		}
+		snapshots = append(snapshots, snap)
+	}
+	return nil
 }
 
 func (e macEnv) removeCLI() error {
@@ -376,6 +660,55 @@ func (e macEnv) removeCLI() error {
 	return result
 }
 
+func writeAtomicFile(path string, data []byte, perm os.FileMode, pattern string) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, wErr := tmp.Write(data)
+	if err := errors.Join(wErr, tmp.Chmod(perm), tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+func skillReceiptMatches(home string, content []byte) bool {
+	rp := skillReceiptPath(home)
+	st, err := os.Lstat(rp)
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	raw, err := os.ReadFile(rp)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(raw)) == sha256Hex(content)
+}
+
+func skillStateAt(home string) string {
+	dst := skillTargetPath(home)
+	st, err := os.Lstat(dst)
+	if os.IsNotExist(err) {
+		return "missing"
+	}
+	if err != nil || !st.Mode().IsRegular() {
+		return "custom"
+	}
+	data, err := os.ReadFile(dst)
+	if err != nil {
+		return "custom"
+	}
+	if bytes.Equal(data, embeddedSkill) {
+		return "installed"
+	}
+	if skillReceiptMatches(home, data) {
+		return "outdated"
+	}
+	return "custom"
+}
+
 func installSkillAt(home string) (string, error) {
 	if !filepath.IsAbs(home) {
 		return "", errors.New("无法确定用户主目录")
@@ -388,40 +721,41 @@ func installSkillAt(home string) (string, error) {
 	if st, err := os.Lstat(dir); err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("Skill 目录不是普通目录：%s", dir)
 	}
+	receipt := []byte(sha256Hex(embeddedSkill) + "\n")
 	if st, err := os.Lstat(dst); err == nil {
 		if !st.Mode().IsRegular() {
 			return "", fmt.Errorf("保留非普通 Skill 文件：%s", dst)
 		}
+		existing, rErr := os.ReadFile(dst)
+		if rErr != nil {
+			return "", rErr
+		}
+		if bytes.Equal(existing, embeddedSkill) {
+			_ = writeAtomicFile(skillReceiptPath(home), receipt, 0644, ".ainet-receipt-*")
+			return dst, nil
+		}
+		if !skillReceiptMatches(home, existing) {
+			return "", fmt.Errorf("检测到自定义 Skill 文件 %s，已保留原内容未覆盖", dst)
+		}
 	} else if !os.IsNotExist(err) {
 		return "", err
 	}
-	tmp, err := os.CreateTemp(dir, ".ainet-skill-*")
-	if err != nil {
+	if err := writeAtomicFile(dst, embeddedSkill, 0644, ".ainet-skill-*"); err != nil {
 		return "", err
 	}
-	defer os.Remove(tmp.Name())
-	_, wErr := tmp.Write(embeddedSkill)
-	if err := errors.Join(wErr, tmp.Chmod(0644), tmp.Close()); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp.Name(), dst); err != nil {
+	if err := writeAtomicFile(skillReceiptPath(home), receipt, 0644, ".ainet-receipt-*"); err != nil {
 		return "", err
 	}
 	return dst, nil
 }
 
 func skillInstalledAt(home string) bool {
-	dst := skillTargetPath(home)
-	st, err := os.Lstat(dst)
-	if err != nil || !st.Mode().IsRegular() {
-		return false
-	}
-	data, err := os.ReadFile(dst)
-	return err == nil && bytes.Contains(data, []byte("name: ainet-gateway"))
+	return skillStateAt(home) == "installed"
 }
 
 func (e macEnv) status() macTools {
-	autostart, _ := e.autostartEnabled()
+	autostartState, autostartTarget, _ := e.autostartState()
+	cliState, cliTarget := e.cliState()
 	look := e.lookPath
 	if look == nil {
 		look = exec.LookPath
@@ -431,15 +765,20 @@ func (e macEnv) status() macTools {
 	if found, err := look("ainet"); err == nil && (found == cmd || found == e.exe) {
 		inPath = true
 	}
-	appPath := macInstallTarget(e.exe)
+	skillState := skillStateAt(e.home)
 	return macTools{
-		Autostart:      autostart,
-		CLIInstalled:   e.cliLinked(),
-		CLIInPath:      inPath,
-		CLIPath:        cmd,
-		SkillInstalled: skillInstalledAt(e.home),
-		SkillPath:      e.skillPath(),
-		AppPath:        appPath,
+		Autostart:       autostartState == "enabled",
+		AutostartState:  autostartState,
+		AutostartTarget: autostartTarget,
+		CLIInstalled:    cliState == "installed",
+		CLIState:        cliState,
+		CLITarget:       cliTarget,
+		CLIInPath:       inPath,
+		CLIPath:         cmd,
+		SkillInstalled:  skillState == "installed",
+		SkillState:      skillState,
+		SkillPath:       e.skillPath(),
+		AppPath:         macInstallTarget(e.exe),
 	}
 }
 

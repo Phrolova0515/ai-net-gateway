@@ -41,7 +41,7 @@ import {
 } from './api'
 
 const ShellTerminal = defineAsyncComponent(() => import('./Terminal.vue'))
-const props = defineProps<{ embedded: boolean; managed: boolean; paired: string }>()
+const props = defineProps<{ embedded: boolean; managed: boolean; paired: string; hidden?: boolean }>()
 defineEmits<{ forget: [device: Device] }>()
 interface TerminalEntry {
   device: Device
@@ -51,6 +51,7 @@ interface TerminalEntry {
   offset: number
 }
 const terminals = ref<TerminalEntry[]>([])
+const activeTerminalId = ref('')
 const tiled = ref(false)
 let nextZ = 40
 let nextOffset = 0
@@ -133,16 +134,33 @@ watch(
     if (next.length !== terminals.value.length) {
       terminals.value = next
       if (next.length < 2) tiled.value = false
+      syncActiveTerminal()
     }
   },
 )
 const activeTerminalIds = computed(() => new Set(terminals.value.map((t) => t.device.id)))
 const visibleTiled = computed(() => tiled.value && terminals.value.some((t) => !t.minimized))
+function syncActiveTerminal() {
+  if (
+    activeTerminalId.value &&
+    terminals.value.some((t) => t.device.id === activeTerminalId.value && !t.minimized)
+  ) {
+    return
+  }
+  let best: TerminalEntry | undefined
+  for (const entry of terminals.value) {
+    if (!entry.minimized && (!best || entry.z > best.z)) {
+      best = entry
+    }
+  }
+  activeTerminalId.value = best ? best.device.id : ''
+}
 function openTerminal(target: Device) {
   const existing = terminals.value.find((t) => t.device.id === target.id)
   if (existing) {
     existing.minimized = false
     existing.z = ++nextZ
+    activeTerminalId.value = target.id
     return
   }
   terminals.value.push({
@@ -152,18 +170,26 @@ function openTerminal(target: Device) {
     z: ++nextZ,
     offset: nextOffset++ % 6,
   })
+  activeTerminalId.value = target.id
 }
 function focusTerminal(id: string) {
   const entry = terminals.value.find((t) => t.device.id === id)
   if (!entry) return
   entry.minimized = false
   entry.z = ++nextZ
+  activeTerminalId.value = id
 }
 function toggleMinimizeTerminal(id: string) {
   const entry = terminals.value.find((t) => t.device.id === id)
   if (!entry) return
   entry.minimized = !entry.minimized
-  if (!entry.minimized) entry.z = ++nextZ
+  if (!entry.minimized) {
+    entry.z = ++nextZ
+    activeTerminalId.value = id
+  } else {
+    if (activeTerminalId.value === id) activeTerminalId.value = ''
+    syncActiveTerminal()
+  }
 }
 function retryTerminal(id: string) {
   const entry = terminals.value.find((t) => t.device.id === id)
@@ -171,10 +197,13 @@ function retryTerminal(id: string) {
   entry.session++
   entry.minimized = false
   entry.z = ++nextZ
+  activeTerminalId.value = id
 }
 function closeTerminal(id: string) {
   terminals.value = terminals.value.filter((t) => t.device.id !== id)
   if (terminals.value.length < 2) tiled.value = false
+  if (activeTerminalId.value === id) activeTerminalId.value = ''
+  syncActiveTerminal()
   sync()
 }
 function toggleTiled() {
@@ -184,6 +213,7 @@ function toggleTiled() {
       entry.minimized = false
     }
   }
+  syncActiveTerminal()
 }
 function resetFilter() {
   query.value = ''
@@ -523,7 +553,9 @@ onUnmounted(() => {
       :key="entry.device.id + ':' + entry.session"
       :device="entry.device"
       :z-index="entry.z"
+      :active="!props.hidden && activeTerminalId === entry.device.id && !entry.minimized"
       :minimized="entry.minimized"
+      :hidden="!!props.hidden"
       :tiled="visibleTiled"
       :offset="entry.offset"
       @focus="focusTerminal(entry.device.id)"
@@ -537,8 +569,12 @@ onUnmounted(() => {
       v-for="entry in terminals"
       :key="entry.device.id"
       class="term-dock-item"
-      :class="{ minimized: entry.minimized }"
-      @click="entry.minimized ? focusTerminal(entry.device.id) : toggleMinimizeTerminal(entry.device.id)"
+      :class="{ minimized: entry.minimized, active: activeTerminalId === entry.device.id && !entry.minimized }"
+      @click="
+        entry.minimized || activeTerminalId !== entry.device.id
+          ? focusTerminal(entry.device.id)
+          : toggleMinimizeTerminal(entry.device.id)
+      "
     >
       <b />
       <Terminal />

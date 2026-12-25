@@ -422,13 +422,18 @@ func handleLocalCLI(args []string) bool {
 				}
 				fmt.Println("已关闭登录后自动启动。")
 			case "status":
-				on, err := env.autostartEnabled()
-				if err != nil {
-					log.Fatal(err)
-				}
-				if on {
+				state, target, err := env.autostartState()
+				switch state {
+				case "enabled":
 					fmt.Println("已开启：", env.launchAgentPath())
-				} else {
+				case "stale":
+					fmt.Printf("路径已失效（当前指向 %s），请运行 ainet autostart on 修复或 ainet autostart off 移除。\n", target)
+				case "conflict":
+					log.Fatal(err)
+				default:
+					if err != nil {
+						log.Fatal(err)
+					}
 					fmt.Println("未开启")
 				}
 			default:

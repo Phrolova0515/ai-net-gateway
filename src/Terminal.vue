@@ -9,12 +9,15 @@ import { ownerKey, type Device } from './api'
 const props = defineProps<{
   device: Device
   zIndex: number
+  active: boolean
   minimized: boolean
+  hidden: boolean
   tiled: boolean
   offset: number
 }>()
 const emit = defineEmits<{ close: []; minimize: []; focus: []; retry: [] }>()
 
+const el = ref<HTMLElement>()
 const screen = ref<HTMLElement>()
 const user = ref('')
 const password = ref('')
@@ -42,13 +45,48 @@ const term = new Terminal({
 const fit = new FitAddon()
 term.loadAddon(fit)
 
+function clampBounds() {
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const width = el.value?.offsetWidth || 760
+  const minVisibleW = Math.min(width, Math.max(200, Math.min(320, vw - 24)))
+  return {
+    maxX: Math.max(12, vw - minVisibleW),
+    maxY: Math.max(52, vh - 96),
+  }
+}
+
+function clampPosition() {
+  if (props.tiled || maximized.value || props.minimized || props.hidden) return
+  const { maxX, maxY } = clampBounds()
+  posX.value = Math.min(maxX, Math.max(12, posX.value))
+  posY.value = Math.min(maxY, Math.max(52, posY.value))
+}
+
 function refit() {
-  if (!ready.value || props.minimized) return
+  if (!ready.value || props.minimized || props.hidden) return
   requestAnimationFrame(() => {
-    if (!ready.value || props.minimized) return
+    if (!ready.value || props.minimized || props.hidden) return
     fit.fit()
     send({ cols: term.cols, rows: term.rows })
   })
+}
+
+function syncFocus() {
+  if (props.active && !props.minimized && !props.hidden) {
+    if (ready.value) term.focus()
+  } else if (document.activeElement && el.value?.contains(document.activeElement)) {
+    term.blur()
+  }
+}
+
+function scheduleFocus() {
+  requestAnimationFrame(() => syncFocus())
+}
+
+function onWindowResize() {
+  clampPosition()
+  refit()
 }
 
 const resize = new ResizeObserver(() => refit())
@@ -73,6 +111,20 @@ function send(payload: object) {
   }
 }
 
+function onWindowPointerDown(e: PointerEvent) {
+  const target = e.target as HTMLElement
+  if (target.closest('.light.close, .light.min')) return
+  emit('focus')
+  if (!target.closest('input, button, textarea')) {
+    scheduleFocus()
+  }
+}
+
+function onBarMouseDown(e: MouseEvent) {
+  if ((e.target as HTMLElement).closest('button')) return
+  e.preventDefault()
+}
+
 function startDrag(e: PointerEvent) {
   if (props.tiled || maximized.value) return
   if ((e.target as HTMLElement).closest('button')) return
@@ -86,8 +138,7 @@ function startDrag(e: PointerEvent) {
 
 function onDrag(e: PointerEvent) {
   if (!dragging) return
-  const maxX = Math.max(12, window.innerWidth - 220)
-  const maxY = Math.max(52, window.innerHeight - 90)
+  const { maxX, maxY } = clampBounds()
   posX.value = Math.min(maxX, Math.max(12, e.clientX - dragOffsetX))
   posY.value = Math.min(maxY, Math.max(52, e.clientY - dragOffsetY))
 }
@@ -99,21 +150,40 @@ function stopDrag() {
 }
 
 watch(
-  () => [props.minimized, props.tiled, maximized.value],
-  async ([min]) => {
-    if (!min) {
-      await nextTick()
-      refit()
-      if (ready.value) term.focus()
+  () => [props.minimized, props.tiled, maximized.value, props.hidden] as const,
+  async ([min, , , hid]) => {
+    if (min || hid) {
+      syncFocus()
+      return
     }
+    await nextTick()
+    clampPosition()
+    refit()
+    scheduleFocus()
+  },
+)
+
+watch(
+  () => props.active,
+  async (isActive) => {
+    if (!isActive) {
+      syncFocus()
+      return
+    }
+    await nextTick()
+    scheduleFocus()
   },
 )
 
 onMounted(() => {
   term.open(screen.value!)
   resize.observe(screen.value!)
+  window.addEventListener('resize', onWindowResize)
+  nextTick(() => clampPosition())
   term.onData((input) => {
-    if (ready.value) send({ input })
+    if (ready.value && props.active && !props.minimized && !props.hidden) {
+      send({ input })
+    }
   })
   term.onResize(({ cols, rows }) => {
     if (ready.value) send({ cols, rows })
@@ -160,7 +230,7 @@ function connect() {
       challenge.value = undefined
       ready.value = true
       refit()
-      requestAnimationFrame(() => term.focus())
+      requestAnimationFrame(() => syncFocus())
     }
   }
   ws.onclose = () => {
@@ -174,6 +244,7 @@ function connect() {
 
 onUnmounted(() => {
   stopDrag()
+  window.removeEventListener('resize', onWindowResize)
   ready.value = false
   resize.disconnect()
   if (ws) {
@@ -186,15 +257,21 @@ onUnmounted(() => {
 
 <template>
   <section
+    ref="el"
     v-show="!minimized"
     class="term-window"
-    :class="{ ready, maximized: !tiled && maximized, tiled }"
+    :class="{ active, ready, maximized: !tiled && maximized, tiled }"
     :style="windowStyle"
     role="dialog"
     :aria-label="'SSH · ' + device.name"
-    @pointerdown="emit('focus')"
+    @pointerdown="onWindowPointerDown"
   >
-    <header class="term-window-bar" @pointerdown="startDrag" @dblclick="!tiled && (maximized = !maximized)">
+    <header
+      class="term-window-bar"
+      @mousedown="onBarMouseDown"
+      @pointerdown="startDrag"
+      @dblclick="!tiled && (maximized = !maximized)"
+    >
       <div class="term-lights">
         <button class="light close" type="button" title="关闭终端" aria-label="关闭终端" @click="emit('close')">
           <X />

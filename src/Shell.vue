@@ -31,10 +31,15 @@ import { theme, toggleTheme } from './theme'
 type Role = 'manager' | 'device' | 'external' | ''
 type MacTools = {
   autostart: boolean
+  autostartState?: 'disabled' | 'enabled' | 'stale' | 'conflict'
+  autostartTarget?: string
   cliInstalled: boolean
+  cliState?: 'missing' | 'installed' | 'stale' | 'incomplete' | 'conflict'
+  cliTarget?: string
   cliInPath: boolean
   cliPath: string
   skillInstalled: boolean
+  skillState?: 'missing' | 'installed' | 'outdated' | 'custom'
   skillPath: string
   appPath: string
 }
@@ -67,6 +72,7 @@ const name = ref('')
 const control = ref('')
 const allowSSH = ref(false)
 const editing = ref(false)
+const consoleSession = ref(0)
 const code = ref('')
 const invite = ref('')
 const copied = ref('')
@@ -140,6 +146,7 @@ async function update(action = 'status', args: object = {}) {
     if (rev !== revision) return
     if (action === 'choose') {
       editing.value = false
+      consoleSession.value++
       role.value = ''
       code.value = ''
       invite.value = ''
@@ -303,7 +310,10 @@ onUnmounted(() => clearInterval(timer))
     {{ error || data?.message }}<button v-if="error" @click="error = ''"><X /></button>
   </div>
   <App
-    v-if="hasConsole && !editing"
+    v-if="hasConsole"
+    v-show="!editing"
+    :key="consoleSession"
+    :hidden="editing"
     :embedded="data?.role === 'manager'"
     :managed="!!data?.managed"
     :paired="data?.paired.map((d) => d.id).join(',') || ''"
@@ -330,7 +340,7 @@ onUnmounted(() => clearInterval(timer))
       </button></template
     >
   </App>
-  <div v-else class="welcome">
+  <div v-if="!hasConsole || editing" class="welcome">
     <header class="welcome-header">
       <div class="wrap bar">
         <div class="brand"><BrandMark class="brand-logo" />AI Net</div>
@@ -677,25 +687,54 @@ onUnmounted(() => clearInterval(timer))
       <div class="mac-item">
         <div>
           <strong>登录后自动启动</strong>
-          <small>通过 LaunchAgent 在登录桌面后自动常驻菜单栏</small>
+          <small v-if="data.mac.autostartState === 'stale'">
+            应用已移动，旧启动项仍指向 {{ data.mac.autostartTarget || '原路径' }}，可修复路径或移除旧项
+          </small>
+          <small v-else-if="data.mac.autostartState === 'conflict'">
+            检测到非 AI Net 管理的启动项，已保留原文件未覆盖
+          </small>
+          <small v-else>通过 LaunchAgent 在登录桌面后自动常驻菜单栏</small>
         </div>
-        <button
-          class="outline"
-          :disabled="!!macBusy"
-          @click="
-            runMacAction(
-              data.mac.autostart ? 'mac-autostart-off' : 'mac-autostart-on',
-              data.mac.autostart ? '已关闭登录后自动启动' : '已开启登录后自动启动',
-            )
-          "
-        >
-          {{ data.mac.autostart ? '已开启 · 关闭' : '开启自启' }}
-        </button>
+        <div class="mac-item-actions">
+          <button
+            v-if="data.mac.autostartState === 'stale'"
+            class="outline"
+            :disabled="!!macBusy"
+            @click="runMacAction('mac-autostart-on', '已更新登录自启路径')"
+          >
+            修复路径
+          </button>
+          <button
+            v-if="data.mac.autostartState === 'stale' || data.mac.autostart"
+            class="outline"
+            :disabled="!!macBusy"
+            @click="runMacAction('mac-autostart-off', '已移除登录后自动启动')"
+          >
+            {{ data.mac.autostartState === 'stale' ? '移除旧项' : '已开启 · 关闭' }}
+          </button>
+          <button
+            v-else
+            class="outline"
+            :disabled="!!macBusy || data.mac.autostartState === 'conflict'"
+            @click="runMacAction('mac-autostart-on', '已开启登录后自动启动')"
+          >
+            {{ data.mac.autostartState === 'conflict' ? '存在冲突' : '开启自启' }}
+          </button>
+        </div>
       </div>
       <div class="mac-item">
         <div>
           <strong>全局 ainet 命令（zsh / bash）</strong>
-          <small>
+          <small v-if="data.mac.cliState === 'stale'">
+            旧命令链接指向 {{ data.mac.cliTarget || '已移动的应用' }}，可修复路径或移除
+          </small>
+          <small v-else-if="data.mac.cliState === 'incomplete'">
+            命令链接存在，但 Shell PATH 配置不完整，请修复配置或移除
+          </small>
+          <small v-else-if="data.mac.cliState === 'conflict'">
+            检测到非 AI Net 管理的同名命令或配置，已保留原文件未覆盖
+          </small>
+          <small v-else>
             {{
               data.mac.cliInstalled
                 ? data.mac.cliInPath
@@ -705,31 +744,61 @@ onUnmounted(() => clearInterval(timer))
             }}
           </small>
         </div>
-        <button
-          class="outline"
-          :disabled="!!macBusy"
-          @click="
-            runMacAction(
-              data.mac.cliInstalled ? 'mac-remove-cli' : 'mac-install-cli',
-              data.mac.cliInstalled ? '已移除全局 ainet 命令' : '已安装全局 ainet 命令（新开终端自动生效）',
-            )
-          "
-        >
-          {{ data.mac.cliInstalled ? '已安装 · 移除' : '一键安装' }}
-        </button>
+        <div class="mac-item-actions">
+          <button
+            v-if="data.mac.cliState === 'stale' || data.mac.cliState === 'incomplete'"
+            class="outline"
+            :disabled="!!macBusy"
+            @click="runMacAction('mac-install-cli', '已修复全局 ainet 命令配置')"
+          >
+            修复配置
+          </button>
+          <button
+            v-if="data.mac.cliInstalled || data.mac.cliState === 'stale' || data.mac.cliState === 'incomplete'"
+            class="outline"
+            :disabled="!!macBusy"
+            @click="runMacAction('mac-remove-cli', '已移除全局 ainet 命令')"
+          >
+            {{ data.mac.cliInstalled ? '已安装 · 移除' : '移除' }}
+          </button>
+          <button
+            v-else
+            class="outline"
+            :disabled="!!macBusy || data.mac.cliState === 'conflict'"
+            @click="runMacAction('mac-install-cli', '已安装全局 ainet 命令（新开终端自动生效）')"
+          >
+            {{ data.mac.cliState === 'conflict' ? '存在冲突' : '一键安装' }}
+          </button>
+        </div>
       </div>
       <div class="mac-item">
         <div>
           <strong>AI Agent Skill（ainet-gateway）</strong>
-          <small>{{ data.mac.skillPath }}</small>
+          <small v-if="data.mac.skillState === 'custom'">
+            检测到自定义 Skill（{{ data.mac.skillPath }}），已保留原内容未覆盖
+          </small>
+          <small v-else-if="data.mac.skillState === 'outdated'">
+            检测到旧版内置 Skill，可安全更新至最新版本
+          </small>
+          <small v-else>{{ data.mac.skillPath }}</small>
         </div>
-        <button
-          class="outline"
-          :disabled="!!macBusy"
-          @click="runMacAction('mac-install-skill', '已安装最新 ainet-gateway Skill')"
-        >
-          {{ data.mac.skillInstalled ? '已安装 · 更新' : '一键安装' }}
-        </button>
+        <div class="mac-item-actions">
+          <button
+            class="outline"
+            :disabled="!!macBusy || data.mac.skillState === 'custom'"
+            @click="runMacAction('mac-install-skill', '已安装最新 ainet-gateway Skill')"
+          >
+            {{
+              data.mac.skillState === 'custom'
+                ? '自定义已保留'
+                : data.mac.skillState === 'outdated'
+                  ? '更新 Skill'
+                  : data.mac.skillInstalled
+                    ? '已安装 · 校验'
+                    : '一键安装'
+            }}
+          </button>
+        </div>
       </div>
     </div>
   </dialog>
