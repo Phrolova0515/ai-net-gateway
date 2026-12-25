@@ -91,11 +91,7 @@ func (e echoEndpoint) dial(ctx context.Context, _ Device, port string) (net.Conn
 	}
 	return (&net.Dialer{}).DialContext(ctx, "tcp", e.addr)
 }
-func echoSSH(ln net.Listener, cfg *sshlib.ServerConfig) {
-	conn, err := ln.Accept()
-	if err != nil {
-		return
-	}
+func echoSSHConn(conn net.Conn, cfg *sshlib.ServerConfig) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
 	server, chans, reqs, err := sshlib.NewServerConn(conn, cfg)
@@ -118,6 +114,14 @@ func echoSSH(ln net.Listener, cfg *sshlib.ServerConfig) {
 			}
 		}
 	}
+}
+
+func echoSSH(ln net.Listener, cfg *sshlib.ServerConfig) {
+	conn, err := ln.Accept()
+	if err != nil {
+		return
+	}
+	echoSSHConn(conn, cfg)
 }
 
 func TestLocalSSHStatus(t *testing.T) {
@@ -298,5 +302,165 @@ func TestTerminalKeyboardInteractive(t *testing.T) {
 	}
 	if err := wsjson.Read(ctx, c, &msg); err != nil || !msg.Ready {
 		t.Fatal("keyboard-interactive login failed", msg.Error, err)
+	}
+}
+
+func TestConcurrentMultiDeviceTerminals(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := sshlib.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &sshlib.ServerConfig{PasswordCallback: func(c sshlib.ConnMetadata, p []byte) (*sshlib.Permissions, error) {
+		if c.User() == "dev" && string(p) == "fixture" {
+			return nil, nil
+		}
+		return nil, errors.New("not authorized")
+	}}
+	cfg.AddHostKey(signer)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go echoSSHConn(conn, cfg)
+		}
+	}()
+
+	g := fixtureGateway()
+	g.gate = serviceGate(t.TempDir())
+	if err := g.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var online []Device
+	for _, d := range g.devices {
+		if d.Online {
+			online = append(online, d)
+		}
+	}
+	if len(online) < 2 {
+		t.Fatalf("expected at least 2 online fixture devices, got %d", len(online))
+	}
+	d1, d2 := online[0], online[1]
+	for _, dev := range []Device{d1, d2} {
+		if g.grants[dev.ID].User == "" {
+			if err := g.mode(dev.ID, "grant", "dev"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := g.mode(dev.ID, "manual", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l := &link{
+		ctx:    ctx,
+		mesh:   echoEndpoint{addr: ln.Addr().String()},
+		paired: map[string]Device{d1.ID: d1, d2.ID: d2},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { l.terminalSession(w, r, g, "owner") }))
+	defer srv.Close()
+
+	openReady := func(dev Device) *websocket.Conn {
+		c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {srv.URL}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := wsjson.Write(ctx, c, terminalMessage{Token: "owner", User: "dev", Device: dev.ID}); err != nil {
+			t.Fatal(err)
+		}
+		var msg struct {
+			Error, Fingerprint string
+			Ready              bool
+		}
+		if err := wsjson.Read(ctx, c, &msg); err != nil || msg.Fingerprint != sshlib.FingerprintSHA256(signer.PublicKey()) {
+			t.Fatalf("%s host identity failed: err=%v msg=%+v", dev.ID, err, msg)
+		}
+		if err := wsjson.Write(ctx, c, terminalMessage{Confirm: msg.Fingerprint, Password: "fixture"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := wsjson.Read(ctx, c, &msg); err != nil || !msg.Ready {
+			t.Fatalf("%s login failed: err=%v msg=%+v", dev.ID, err, msg)
+		}
+		return c
+	}
+
+	c1 := openReady(d1)
+	defer c1.CloseNow()
+	c2 := openReady(d2)
+	defer c2.CloseNow()
+
+	// Duplicate terminal to the same device must be rejected while active.
+	dup, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {srv.URL}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dup.CloseNow()
+	if err := wsjson.Write(ctx, dup, terminalMessage{Token: "owner", User: "dev", Device: d1.ID}); err != nil {
+		t.Fatal(err)
+	}
+	var dupMsg struct{ Error string }
+	if err := wsjson.Read(ctx, dup, &dupMsg); err != nil || dupMsg.Error == "" {
+		t.Fatalf("expected duplicate terminal error, got err=%v msg=%+v", err, dupMsg)
+	}
+
+	// Both terminals echo independently.
+	if err := wsjson.Write(ctx, c1, terminalMessage{Input: "ping-one"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := wsjson.Write(ctx, c2, terminalMessage{Input: "ping-two"}); err != nil {
+		t.Fatal(err)
+	}
+	typ, out1, err := c1.Read(ctx)
+	if err != nil || typ != websocket.MessageBinary || string(out1) != "ping-one" {
+		t.Fatalf("c1 echo failed: typ=%v out=%q err=%v", typ, out1, err)
+	}
+	typ, out2, err := c2.Read(ctx)
+	if err != nil || typ != websocket.MessageBinary || string(out2) != "ping-two" {
+		t.Fatalf("c2 echo failed: typ=%v out=%q err=%v", typ, out2, err)
+	}
+
+	// Revoking d1 closes c1 while keeping c2 alive and echoing.
+	if err := g.mode(d1.ID, "revoke", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c1.Read(ctx); err == nil {
+		t.Fatal("c1 must close when d1 is revoked")
+	}
+	if err := wsjson.Write(ctx, c2, terminalMessage{Input: "still-alive"}); err != nil {
+		t.Fatal(err)
+	}
+	typ, out2, err = c2.Read(ctx)
+	if err != nil || typ != websocket.MessageBinary || string(out2) != "still-alive" {
+		t.Fatalf("c2 must stay alive after d1 revoked: typ=%v out=%q err=%v", typ, out2, err)
+	}
+
+	// Revoking d2 closes c2 and releases the update lock.
+	if err := g.mode(d2.ID, "revoke", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c2.Read(ctx); err == nil {
+		t.Fatal("c2 must close when d2 is revoked")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if release, err := g.gate.acquire(true); err == nil {
+			release()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("service update gate remained locked after all terminals closed")
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }

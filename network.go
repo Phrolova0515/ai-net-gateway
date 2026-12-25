@@ -211,6 +211,9 @@ type link struct {
 	terminal      net.Listener
 	ctx           context.Context
 	cancel        context.CancelFunc
+	wakeCh        chan string
+	pingPeer      func(context.Context, netip.Addr) error
+	onRecover     func(context.Context)
 }
 
 func newLink(p profile, m *tailnet, path string, gate workGate) (*link, error) {
@@ -223,6 +226,17 @@ func newLink(p profile, m *tailnet, path string, gate workGate) (*link, error) {
 		paired:   map[string]Device{},
 		checkSem: make(chan struct{}, maxDeviceChecks),
 		sshSem:   make(chan struct{}, maxSSHForwards),
+		wakeCh:   make(chan string, 1),
+		pingPeer: func(ctx context.Context, ip netip.Addr) error {
+			reply, err := m.local.Ping(ctx, ip, tailcfg.PingTSMP)
+			if err != nil {
+				return err
+			}
+			if reply == nil || reply.Err != "" {
+				return errors.New("ping failed")
+			}
+			return nil
+		},
 	}
 	if p.Control == "" {
 		if err := loadJSON(path, &l.paired); err != nil {
@@ -247,6 +261,7 @@ func newLink(p profile, m *tailnet, path string, gate workGate) (*link, error) {
 	if p.Role == "device" && (p.Control != "" || len(l.paired) == 1) {
 		go l.resumeManager(m.local)
 	}
+	go l.watchRecovery(10*time.Second, 15*time.Second, 2*time.Second, time.Now)
 	go l.httpServer.Serve(ln)
 	return l, nil
 }

@@ -1,0 +1,215 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type recoveryStubMesh struct {
+	mesh
+	mu           sync.Mutex
+	stage        string
+	ip           string
+	infoErr      error
+	peers        []Device
+	managers     map[string]bool
+	rebinds      []string
+	linkCallback func()
+}
+
+func (m *recoveryStubMesh) info(context.Context) (networkInfo, []Device, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.infoErr != nil {
+		return networkInfo{}, nil, m.infoErr
+	}
+	return networkInfo{
+		Stage:             m.stage,
+		IP:                m.ip,
+		Managed:           true,
+		ManagerAuthorized: true,
+		managers:          m.managers,
+	}, append([]Device(nil), m.peers...), nil
+}
+
+func (m *recoveryStubMesh) rebind(_ context.Context, reason string) {
+	m.mu.Lock()
+	m.rebinds = append(m.rebinds, reason)
+	m.mu.Unlock()
+}
+
+func (m *recoveryStubMesh) watchLinkChange(cb func()) func() {
+	m.mu.Lock()
+	m.linkCallback = cb
+	m.mu.Unlock()
+	return func() {
+		m.mu.Lock()
+		m.linkCallback = nil
+		m.mu.Unlock()
+	}
+}
+
+func (m *recoveryStubMesh) rebindCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.rebinds)
+}
+
+func TestRecoveryOnWakeSleepJumpAndReconnect(t *testing.T) {
+	mgr := Device{ID: "mgr-1", Name: "MacMini", OS: "darwin", IP: "100.64.0.1", Online: true}
+	m := &recoveryStubMesh{
+		stage:    "Running",
+		ip:       "100.64.0.3",
+		peers:    []Device{mgr},
+		managers: map[string]bool{mgr.ID: true},
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var pings atomic.Int32
+	var recovers atomic.Int32
+	l := &link{
+		profile:  profile{Role: "device", Name: "rm10", Control: "https://hs.example.test"},
+		mesh:     m,
+		paired:   map[string]Device{},
+		ctx:      ctx,
+		cancel:   cancel,
+		wakeCh:   make(chan string, 1),
+		pingPeer: func(_ context.Context, ip netip.Addr) error {
+			if ip.String() == mgr.IP {
+				pings.Add(1)
+			}
+			return nil
+		},
+		onRecover: func(context.Context) {
+			recovers.Add(1)
+		},
+	}
+	l.managerSample = &managerSample{peer: mgr, result: &quality{Route: "timeout"}}
+
+	var clockMu sync.Mutex
+	fakeNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fakeNow
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(d)
+		clockMu.Unlock()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.watchRecovery(15*time.Millisecond, 50*time.Millisecond, 0, nowFn)
+	}()
+
+	waitFor := func(cond func() bool, msg string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal(msg)
+	}
+
+	// 1. Explicit OS wake trigger clears stale managerSample, rebinds mesh, pings manager, invokes callback.
+	l.triggerRecovery("system-wake")
+	waitFor(func() bool { return recovers.Load() >= 1 && pings.Load() >= 1 && m.rebindCount() >= 1 }, "explicit wake did not trigger recovery")
+	l.mu.Lock()
+	if l.managerSample != nil {
+		l.mu.Unlock()
+		t.Fatal("stale managerSample was not cleared on wake")
+	}
+	l.mu.Unlock()
+
+	// 2. Wall-clock sleep jump triggers sleep-wake recovery automatically.
+	prevRecovers := recovers.Load()
+	advance(5 * time.Minute)
+	waitFor(func() bool { return recovers.Load() > prevRecovers }, "wall-clock sleep jump did not trigger recovery")
+
+	// 3. Offline -> Online transition triggers reconnect recovery automatically.
+	m.mu.Lock()
+	m.infoErr = errors.New("network down")
+	m.mu.Unlock()
+	time.Sleep(40 * time.Millisecond)
+
+	prevRecovers = recovers.Load()
+	m.mu.Lock()
+	m.infoErr = nil
+	m.stage = "Running"
+	m.mu.Unlock()
+	waitFor(func() bool { return recovers.Load() > prevRecovers }, "offline->online transition did not trigger recovery")
+
+	// 4. OS netmon link-change callback triggers recovery.
+	prevRecovers = recovers.Load()
+	m.mu.Lock()
+	cb := m.linkCallback
+	m.mu.Unlock()
+	if cb == nil {
+		t.Fatal("netmon link-change callback was not registered")
+	}
+	cb()
+	waitFor(func() bool { return recovers.Load() > prevRecovers }, "link-change callback did not trigger recovery")
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchRecovery did not exit on cancel")
+	}
+}
+
+func TestManagerRecoveryPreservesManualLockAndRefreshesSamples(t *testing.T) {
+	g := fixtureGateway()
+	g.autoAgent = true
+	if err := g.refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.mode("rk3588", "manual", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.mode("jetson", "revoke", ""); err != nil {
+		t.Fatal(err)
+	}
+	stale := quality{Route: "timeout", Measured: time.Now()}
+	g.mu.Lock()
+	g.samples[Device{"rk3588", "RK3588", "Linux", "100.64.0.11", true}] = &stale
+	g.mu.Unlock()
+
+	var probed atomic.Int32
+	g.probe = func(_ context.Context, d Device) quality {
+		probed.Add(1)
+		return fixtureQuality(d)
+	}
+
+	g.recoverAfterWake(t.Context())
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if probed.Load() >= 4 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if probed.Load() == 0 {
+		t.Fatal("expected manager recovery to re-probe online devices")
+	}
+	if _, err := g.run(t.Context(), "rk3588", "system", "Agent"); err == nil {
+		t.Fatal("manual lock lost after wake recovery")
+	}
+	if _, err := g.run(t.Context(), "jetson", "system", "Agent"); err == nil {
+		t.Fatal("revoked status lost after wake recovery")
+	}
+}

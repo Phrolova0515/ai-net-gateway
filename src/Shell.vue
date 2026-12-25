@@ -21,6 +21,7 @@ import {
   Sparkles,
   Sun,
   Moon,
+  Terminal,
 } from '@lucide/vue'
 import App from './App.vue'
 import BrandMark from './BrandMark.vue'
@@ -28,6 +29,15 @@ import { latency, post, routes, type Device, type UpdateInfo } from './api'
 import { theme, toggleTheme } from './theme'
 
 type Role = 'manager' | 'device' | 'external' | ''
+type MacTools = {
+  autostart: boolean
+  cliInstalled: boolean
+  cliInPath: boolean
+  cliPath: string
+  skillInstalled: boolean
+  skillPath: string
+  appPath: string
+}
 type Setup = {
   role: Role
   name: string
@@ -47,6 +57,7 @@ type Setup = {
   managerQuality?: Device['quality']
   sshService?: 'responding' | 'unreachable' | 'unknown'
   code?: string
+  mac?: MacTools
 }
 const data = ref<Setup>()
 const pending = ref(false)
@@ -83,6 +94,10 @@ const controlLabel = computed(() => {
 const pairModal = ref<HTMLDialogElement>()
 const confirm = ref<HTMLDialogElement>()
 const updateModal = ref<HTMLDialogElement>()
+const macModal = ref<HTMLDialogElement>()
+const macError = ref('')
+const macNotice = ref('')
+const macBusy = ref('')
 const removal = ref<Device>()
 const updateInfo = ref<UpdateInfo>()
 const checkingUpdate = ref(false)
@@ -253,6 +268,25 @@ async function openReleasePage() {
     updateError.value = (e as Error).message
   }
 }
+function openMacSheet() {
+  macError.value = ''
+  macNotice.value = ''
+  macModal.value?.showModal()
+}
+async function runMacAction(action: string, okMessage: string) {
+  if (macBusy.value) return
+  macBusy.value = action
+  macError.value = ''
+  macNotice.value = ''
+  try {
+    data.value = await post<Setup>('/setup', { action })
+    macNotice.value = okMessage
+  } catch (e) {
+    macError.value = (e as Error).message
+  } finally {
+    macBusy.value = ''
+  }
+}
 let timer: number
 onMounted(() => {
   update()
@@ -283,6 +317,9 @@ onUnmounted(() => clearInterval(timer))
     >
       <Sun v-if="theme === 'dark'" /><Moon v-else />
     </button>
+    <button v-if="data?.mac" class="mac-tools-trigger" @click="openMacSheet">
+      <Terminal />Mac 集成
+    </button>
     <button class="update-trigger" :class="{ hasNew: updateInfo?.available }" @click="openUpdateSheet">
       <Download />{{ updateLabel }}<i v-if="updateInfo?.available" />
     </button>
@@ -305,6 +342,9 @@ onUnmounted(() => clearInterval(timer))
             @click="toggleTheme"
           >
             <Sun v-if="theme === 'dark'" /><Moon v-else />
+          </button>
+          <button v-if="data?.mac" class="mac-tools-trigger" @click="openMacSheet">
+            <Terminal />Mac 集成
           </button>
           <button
             class="update-trigger"
@@ -620,6 +660,77 @@ onUnmounted(() => clearInterval(timer))
         <RefreshCw :class="{ spin: checkingUpdate }" />重新检查
       </button>
       <button class="outline" @click="openReleasePage"><ExternalLink />GitHub</button>
+    </div>
+  </dialog>
+  <dialog ref="macModal" class="mac-sheet" aria-label="Mac 系统集成">
+    <div class="title">
+      <span class="glyph"><Terminal /></span>
+      <div>
+        <h2>Mac 系统集成</h2>
+        <small>{{ data?.mac?.appPath || 'AI Net.app' }}</small>
+      </div>
+      <button aria-label="关闭" @click="macModal?.close()"><X /></button>
+    </div>
+    <div v-if="macError" class="alert">{{ macError }}</div>
+    <div v-if="macNotice" class="mac-ok">{{ macNotice }}</div>
+    <div v-if="data?.mac" class="mac-items">
+      <div class="mac-item">
+        <div>
+          <strong>登录后自动启动</strong>
+          <small>通过 LaunchAgent 在登录桌面后自动常驻菜单栏</small>
+        </div>
+        <button
+          class="outline"
+          :disabled="!!macBusy"
+          @click="
+            runMacAction(
+              data.mac.autostart ? 'mac-autostart-off' : 'mac-autostart-on',
+              data.mac.autostart ? '已关闭登录后自动启动' : '已开启登录后自动启动',
+            )
+          "
+        >
+          {{ data.mac.autostart ? '已开启 · 关闭' : '开启自启' }}
+        </button>
+      </div>
+      <div class="mac-item">
+        <div>
+          <strong>全局 ainet 命令（zsh / bash）</strong>
+          <small>
+            {{
+              data.mac.cliInstalled
+                ? data.mac.cliInPath
+                  ? '已安装并生效 · ' + data.mac.cliPath
+                  : '已安装 · 新终端自动生效（当前终端可执行 export PATH="$PATH:$HOME/.local/bin"）'
+                : '安装至 ~/.local/bin/ainet 并自动配置 zsh / bash PATH'
+            }}
+          </small>
+        </div>
+        <button
+          class="outline"
+          :disabled="!!macBusy"
+          @click="
+            runMacAction(
+              data.mac.cliInstalled ? 'mac-remove-cli' : 'mac-install-cli',
+              data.mac.cliInstalled ? '已移除全局 ainet 命令' : '已安装全局 ainet 命令（新开终端自动生效）',
+            )
+          "
+        >
+          {{ data.mac.cliInstalled ? '已安装 · 移除' : '一键安装' }}
+        </button>
+      </div>
+      <div class="mac-item">
+        <div>
+          <strong>AI Agent Skill（ainet-gateway）</strong>
+          <small>{{ data.mac.skillPath }}</small>
+        </div>
+        <button
+          class="outline"
+          :disabled="!!macBusy"
+          @click="runMacAction('mac-install-skill', '已安装最新 ainet-gateway Skill')"
+        >
+          {{ data.mac.skillInstalled ? '已安装 · 更新' : '一键安装' }}
+        </button>
+      </div>
     </div>
   </dialog>
 </template>

@@ -124,6 +124,9 @@ func main() {
 		return
 	}
 	if flag.NArg() > 0 {
+		if handleLocalCLI(flag.Args()) {
+			return
+		}
 		var current instance
 		if loadJSON(path, &current) != nil || !current.valid() {
 			log.Fatal("请先启动 AI Net")
@@ -213,6 +216,7 @@ func launch(dir, path string, p profile, opts launchOptions) error {
 		return err
 	}
 	defer os.Remove(path)
+	defer setSystemWakeHandler(a.notifySystemWake)()
 	initialNotice, initialNode := a.notice, a.node
 	if runtime.GOOS == "windows" && initialNotice == "" {
 		if exe, err := executablePath(); err == nil {
@@ -326,7 +330,7 @@ func client(args []string, current instance) {
 	case len(args) == 3 && args[0] == "check":
 		r = request{Action: "run", Device: args[1], Check: args[2]}
 	default:
-		log.Fatal("ainet token | ainet devices | ainet grant <id> | ainet check <id> system|uptime|disk")
+		log.Fatal("ainet token | ainet devices | ainet grant <id> | ainet check <id> system|uptime|disk | ainet install-skill")
 	}
 	key := os.Getenv("AINET_AGENT_TOKEN")
 	if key == "" {
@@ -364,4 +368,74 @@ func client(args []string, current instance) {
 	if result.Warning != "" || (r.Action == "run" && result.Status != "done") {
 		os.Exit(1)
 	}
+}
+
+func handleLocalCLI(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "install-skill":
+		home, err := os.UserHomeDir()
+		if err != nil {
+			log.Fatal(err)
+		}
+		dst, err := installSkillAt(home)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("已安装 AI Net Agent Skill：", dst)
+		return true
+	case "install-cli", "remove-cli", "autostart":
+		if runtime.GOOS != "darwin" {
+			log.Fatal("该命令仅用于 macOS（Linux 请直接运行 ainet 进入管理菜单）")
+		}
+		env, err := currentMacEnv()
+		if err != nil {
+			log.Fatal(err)
+		}
+		switch args[0] {
+		case "install-cli":
+			if err := env.installCLI(); err != nil {
+				log.Fatal(err)
+			}
+			fmt.Println("已安装全局命令：", env.cliPath())
+			fmt.Println(`新终端自动生效；当前终端可执行一次：export PATH="$PATH:$HOME/.local/bin"`)
+		case "remove-cli":
+			if err := env.removeCLI(); err != nil {
+				log.Fatal(err)
+			}
+			fmt.Println("已卸载全局 ainet 命令及 PATH 配置。")
+		case "autostart":
+			if len(args) != 2 {
+				log.Fatal("用法：ainet autostart on | off | status")
+			}
+			switch args[1] {
+			case "on":
+				if err := env.enableAutostart(); err != nil {
+					log.Fatal(err)
+				}
+				fmt.Println("已开启登录后自动启动：", env.launchAgentPath())
+			case "off":
+				if err := env.disableAutostart(); err != nil {
+					log.Fatal(err)
+				}
+				fmt.Println("已关闭登录后自动启动。")
+			case "status":
+				on, err := env.autostartEnabled()
+				if err != nil {
+					log.Fatal(err)
+				}
+				if on {
+					fmt.Println("已开启：", env.launchAgentPath())
+				} else {
+					fmt.Println("未开启")
+				}
+			default:
+				log.Fatal("用法：ainet autostart on | off | status")
+			}
+		}
+		return true
+	}
+	return false
 }

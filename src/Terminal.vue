@@ -1,13 +1,20 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
-import { X } from '@lucide/vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { Maximize2, Minimize2, Minus, X } from '@lucide/vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { ownerKey, type Device } from './api'
-const props = defineProps<{ device: Device }>()
-defineEmits<{ close: []; retry: [] }>()
-const modal = ref<HTMLDialogElement>()
+
+const props = defineProps<{
+  device: Device
+  zIndex: number
+  minimized: boolean
+  tiled: boolean
+  offset: number
+}>()
+const emit = defineEmits<{ close: []; minimize: []; focus: []; retry: [] }>()
+
 const screen = ref<HTMLElement>()
 const user = ref('')
 const password = ref('')
@@ -17,7 +24,16 @@ const fingerprint = ref('')
 const failure = ref('')
 const busy = ref(false)
 const ready = ref(false)
+const maximized = ref(false)
+
+const posX = ref(Math.max(24, Math.round((window.innerWidth - 760) / 2) + props.offset * 28))
+const posY = ref(Math.max(64, Math.round((window.innerHeight - 520) / 2) + props.offset * 24))
+
 let ws: WebSocket | undefined
+let dragging = false
+let dragOffsetX = 0
+let dragOffsetY = 0
+
 const term = new Terminal({
   fontSize: 13.5,
   fontFamily: "'SF Mono', ui-monospace, 'Cascadia Mono', Consolas, monospace",
@@ -25,16 +41,75 @@ const term = new Terminal({
 })
 const fit = new FitAddon()
 term.loadAddon(fit)
-const resize = new ResizeObserver(() => {
-  if (ready.value) fit.fit()
+
+function refit() {
+  if (!ready.value || props.minimized) return
+  requestAnimationFrame(() => {
+    if (!ready.value || props.minimized) return
+    fit.fit()
+    send({ cols: term.cols, rows: term.rows })
+  })
+}
+
+const resize = new ResizeObserver(() => refit())
+
+const windowStyle = computed(() => {
+  if (props.tiled) {
+    return { zIndex: props.zIndex }
+  }
+  if (maximized.value) {
+    return { zIndex: props.zIndex }
+  }
+  return {
+    zIndex: props.zIndex,
+    left: `${posX.value}px`,
+    top: `${posY.value}px`,
+  }
 })
+
 function send(payload: object) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload))
   }
 }
+
+function startDrag(e: PointerEvent) {
+  if (props.tiled || maximized.value) return
+  if ((e.target as HTMLElement).closest('button')) return
+  emit('focus')
+  dragging = true
+  dragOffsetX = e.clientX - posX.value
+  dragOffsetY = e.clientY - posY.value
+  window.addEventListener('pointermove', onDrag)
+  window.addEventListener('pointerup', stopDrag)
+}
+
+function onDrag(e: PointerEvent) {
+  if (!dragging) return
+  const maxX = Math.max(12, window.innerWidth - 220)
+  const maxY = Math.max(52, window.innerHeight - 90)
+  posX.value = Math.min(maxX, Math.max(12, e.clientX - dragOffsetX))
+  posY.value = Math.min(maxY, Math.max(52, e.clientY - dragOffsetY))
+}
+
+function stopDrag() {
+  dragging = false
+  window.removeEventListener('pointermove', onDrag)
+  window.removeEventListener('pointerup', stopDrag)
+}
+
+watch(
+  () => [props.minimized, props.tiled, maximized.value],
+  async ([min]) => {
+    if (!min) {
+      await nextTick()
+      refit()
+      if (ready.value) term.focus()
+    }
+  },
+)
+
 onMounted(() => {
-  modal.value!.showModal()
   term.open(screen.value!)
   resize.observe(screen.value!)
   term.onData((input) => {
@@ -44,6 +119,7 @@ onMounted(() => {
     if (ready.value) send({ cols, rows })
   })
 })
+
 function connect() {
   if (busy.value) return
   busy.value = true
@@ -83,12 +159,8 @@ function connect() {
     if (msg.ready) {
       challenge.value = undefined
       ready.value = true
-      requestAnimationFrame(() => {
-        if (!ready.value) return
-        fit.fit()
-        send({ cols: term.cols, rows: term.rows })
-        term.focus()
-      })
+      refit()
+      requestAnimationFrame(() => term.focus())
     }
   }
   ws.onclose = () => {
@@ -99,7 +171,9 @@ function connect() {
     ready.value = false
   }
 }
+
 onUnmounted(() => {
+  stopDrag()
   ready.value = false
   resize.disconnect()
   if (ws) {
@@ -109,51 +183,84 @@ onUnmounted(() => {
   term.dispose()
 })
 </script>
+
 <template>
-  <dialog ref="modal" :class="{ consoleWindow: ready }" @close="$emit('close')">
-    <div class="title">
-      <h2>SSH · {{ device.name }}</h2>
-      <button aria-label="关闭终端" @click="modal?.close()"><X /></button>
-    </div>
-    <div v-if="failure" class="enrollment">
-      <div class="alert">{{ failure }}</div>
-      <button class="outline" type="button" @click="$emit('retry')">重新连接</button>
-    </div>
-    <form v-else-if="!ready" class="enrollment" @submit.prevent="connect">
-      <template v-if="challenge">
-        <p>来自 {{ device.name }} 的 SSH 认证请求</p>
-        <p v-if="challenge.instruction">{{ challenge.instruction }}</p>
-        <label v-for="(prompt, i) in challenge.prompts" :key="i">
-          {{ prompt || '认证信息' }}
-          <input v-model="answers[i]" type="password" autocomplete="off" required :disabled="busy" />
-        </label>
-      </template>
-      <label v-else-if="!fingerprint"
-        >设备 SSH 用户名<input
-          v-model.trim="user"
-          :disabled="busy"
-          pattern="[a-zA-Z_][a-zA-Z0-9_.\-]{0,62}"
-          required
-          autofocus
-      /></label>
-      <template v-else>
-        <p>请通过可信渠道核对 {{ device.name }} 的 SSH 主机指纹，确认一致后再输入密码。</p>
-        <code class="paircode">{{ fingerprint }}</code>
-        <label
-          >{{ user }} 的 SSH 密码<input
-            type="password"
-            required
-            autocomplete="off"
+  <section
+    v-show="!minimized"
+    class="term-window"
+    :class="{ ready, maximized: !tiled && maximized, tiled }"
+    :style="windowStyle"
+    role="dialog"
+    :aria-label="'SSH · ' + device.name"
+    @pointerdown="emit('focus')"
+  >
+    <header class="term-window-bar" @pointerdown="startDrag" @dblclick="!tiled && (maximized = !maximized)">
+      <div class="term-lights">
+        <button class="light close" type="button" title="关闭终端" aria-label="关闭终端" @click="emit('close')">
+          <X />
+        </button>
+        <button class="light min" type="button" title="最小化（保持连接）" aria-label="最小化终端" @click="emit('minimize')">
+          <Minus />
+        </button>
+        <button
+          v-if="!tiled"
+          class="light max"
+          type="button"
+          :title="maximized ? '还原大小' : '最大化'"
+          :aria-label="maximized ? '还原终端大小' : '最大化终端'"
+          @click="maximized = !maximized"
+        >
+          <Minimize2 v-if="maximized" /><Maximize2 v-else />
+        </button>
+      </div>
+      <div class="term-window-title">
+        <i class="term-dot" :class="{ online: ready, err: !!failure }" />
+        <strong>SSH · {{ device.name }}</strong>
+        <small>{{ device.ip }}</small>
+      </div>
+    </header>
+
+    <div class="term-window-body">
+      <div v-if="failure" class="enrollment term-form">
+        <div class="alert">{{ failure }}</div>
+        <button class="outline" type="button" @click="emit('retry')">重新连接</button>
+      </div>
+      <form v-else-if="!ready" class="enrollment term-form" @submit.prevent="connect">
+        <template v-if="challenge">
+          <p>来自 {{ device.name }} 的 SSH 认证请求</p>
+          <p v-if="challenge.instruction">{{ challenge.instruction }}</p>
+          <label v-for="(prompt, i) in challenge.prompts" :key="i">
+            {{ prompt || '认证信息' }}
+            <input v-model="answers[i]" type="password" autocomplete="off" required :disabled="busy" />
+          </label>
+        </template>
+        <label v-else-if="!fingerprint"
+          >设备 SSH 用户名<input
+            v-model.trim="user"
             :disabled="busy"
-            v-model="password"
+            pattern="[a-zA-Z_][a-zA-Z0-9_.\-]{0,62}"
+            required
+            autofocus
         /></label>
-      </template>
-      <button class="primary" :disabled="busy">
-        {{
-          busy ? '正在连接…' : challenge ? '提交认证' : fingerprint ? '确认指纹并登录' : '获取主机指纹'
-        }}
-      </button>
-    </form>
-    <div v-show="ready" class="ssh-screen" ref="screen"></div>
-  </dialog>
+        <template v-else>
+          <p>请通过可信渠道核对 {{ device.name }} 的 SSH 主机指纹，确认一致后再输入密码。</p>
+          <code class="paircode">{{ fingerprint }}</code>
+          <label
+            >{{ user }} 的 SSH 密码<input
+              type="password"
+              required
+              autocomplete="off"
+              :disabled="busy"
+              v-model="password"
+          /></label>
+        </template>
+        <button class="primary" :disabled="busy">
+          {{
+            busy ? '正在连接…' : challenge ? '提交认证' : fingerprint ? '确认指纹并登录' : '获取主机指纹'
+          }}
+        </button>
+      </form>
+      <div v-show="ready" class="ssh-screen" ref="screen"></div>
+    </div>
+  </section>
 </template>

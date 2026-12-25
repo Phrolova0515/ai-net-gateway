@@ -25,6 +25,7 @@ import {
   Clock3,
   Radio,
   Unplug,
+  LayoutGrid,
 } from '@lucide/vue'
 import BrandMark from './BrandMark.vue'
 import {
@@ -42,8 +43,17 @@ import {
 const ShellTerminal = defineAsyncComponent(() => import('./Terminal.vue'))
 const props = defineProps<{ embedded: boolean; managed: boolean; paired: string }>()
 defineEmits<{ forget: [device: Device] }>()
-const terminalDevice = ref<Device>()
-const session = ref(0)
+interface TerminalEntry {
+  device: Device
+  session: number
+  minimized: boolean
+  z: number
+  offset: number
+}
+const terminals = ref<TerminalEntry[]>([])
+const tiled = ref(false)
+let nextZ = 40
+let nextOffset = 0
 watch(
   () => props.paired,
   () => sync('refresh'),
@@ -94,30 +104,86 @@ watch(
   () => device.value?.id,
   (id) => {
     if (id) selected.value = id
-    terminalDevice.value = undefined
     username.value = ''
     copied.value = ''
     check.value = 'system'
   },
 )
-watch(device, (current) => {
-  const opened = terminalDevice.value
-  if (
-    opened &&
-    (!current?.manual ||
-      !current.online ||
-      !current.supported ||
-      current.id !== opened.id ||
-      current.ip !== opened.ip ||
-      current.name !== opened.name ||
-      current.user !== opened.user)
-  ) {
-    terminalDevice.value = undefined
+watch(
+  () => state.value.devices,
+  (devices) => {
+    if (!terminals.value.length) return
+    const byId = new Map(devices.map((d) => [d.id, d]))
+    const next: TerminalEntry[] = []
+    for (const entry of terminals.value) {
+      const current = byId.get(entry.device.id)
+      if (
+        current &&
+        current.manual &&
+        current.online &&
+        current.supported &&
+        current.ip === entry.device.ip &&
+        current.name === entry.device.name &&
+        current.user === entry.device.user
+      ) {
+        entry.device = current
+        next.push(entry)
+      }
+    }
+    if (next.length !== terminals.value.length) {
+      terminals.value = next
+      if (next.length < 2) tiled.value = false
+    }
+  },
+)
+const activeTerminalIds = computed(() => new Set(terminals.value.map((t) => t.device.id)))
+const visibleTiled = computed(() => tiled.value && terminals.value.some((t) => !t.minimized))
+function openTerminal(target: Device) {
+  const existing = terminals.value.find((t) => t.device.id === target.id)
+  if (existing) {
+    existing.minimized = false
+    existing.z = ++nextZ
+    return
   }
-})
-function closeTerminal() {
-  terminalDevice.value = undefined
+  terminals.value.push({
+    device: target,
+    session: 1,
+    minimized: false,
+    z: ++nextZ,
+    offset: nextOffset++ % 6,
+  })
+}
+function focusTerminal(id: string) {
+  const entry = terminals.value.find((t) => t.device.id === id)
+  if (!entry) return
+  entry.minimized = false
+  entry.z = ++nextZ
+}
+function toggleMinimizeTerminal(id: string) {
+  const entry = terminals.value.find((t) => t.device.id === id)
+  if (!entry) return
+  entry.minimized = !entry.minimized
+  if (!entry.minimized) entry.z = ++nextZ
+}
+function retryTerminal(id: string) {
+  const entry = terminals.value.find((t) => t.device.id === id)
+  if (!entry) return
+  entry.session++
+  entry.minimized = false
+  entry.z = ++nextZ
+}
+function closeTerminal(id: string) {
+  terminals.value = terminals.value.filter((t) => t.device.id !== id)
+  if (terminals.value.length < 2) tiled.value = false
   sync()
+}
+function toggleTiled() {
+  tiled.value = !tiled.value
+  if (tiled.value) {
+    for (const entry of terminals.value) {
+      entry.minimized = false
+    }
+  }
 }
 function resetFilter() {
   query.value = ''
@@ -367,18 +433,11 @@ onUnmounted(() => {
           <button
             class="outline"
             v-if="embedded && device.user"
-            :disabled="busy"
-            @click="terminalDevice = device"
+            :disabled="busy && !activeTerminalIds.has(device.id)"
+            @click="openTerminal(device)"
           >
-            <Terminal />打开 SSH 终端
+            <Terminal />{{ activeTerminalIds.has(device.id) ? '切换到 SSH 终端' : '打开 SSH 终端' }}
           </button>
-          <ShellTerminal
-            v-if="embedded && device.user && terminalDevice"
-            :key="session"
-            :device="terminalDevice"
-            @retry="session++"
-            @close="closeTerminal"
-          />
           <div v-if="!embedded && device.user" class="output-box">
             <pre>{{ login }}</pre>
             <button @click="copy('login', login)">
@@ -458,6 +517,37 @@ onUnmounted(() => {
       </aside>
     </div>
   </main>
+  <div v-if="embedded && terminals.length" class="term-workspace" :class="{ tiled: visibleTiled }">
+    <ShellTerminal
+      v-for="entry in terminals"
+      :key="entry.device.id + ':' + entry.session"
+      :device="entry.device"
+      :z-index="entry.z"
+      :minimized="entry.minimized"
+      :tiled="visibleTiled"
+      :offset="entry.offset"
+      @focus="focusTerminal(entry.device.id)"
+      @minimize="toggleMinimizeTerminal(entry.device.id)"
+      @retry="retryTerminal(entry.device.id)"
+      @close="closeTerminal(entry.device.id)"
+    />
+  </div>
+  <div v-if="embedded && terminals.length" class="term-dock" role="region" aria-label="已打开的 SSH 终端">
+    <button
+      v-for="entry in terminals"
+      :key="entry.device.id"
+      class="term-dock-item"
+      :class="{ minimized: entry.minimized }"
+      @click="entry.minimized ? focusTerminal(entry.device.id) : toggleMinimizeTerminal(entry.device.id)"
+    >
+      <b />
+      <Terminal />
+      <span>{{ entry.device.name }}</span>
+    </button>
+    <button v-if="terminals.length >= 2" class="term-dock-tile" :class="{ active: visibleTiled }" @click="toggleTiled">
+      <LayoutGrid />{{ visibleTiled ? '浮动窗口' : '并排平铺' }}
+    </button>
+  </div>
   <dialog ref="help" aria-label="接入说明">
     <div class="title">
       <h2>接入说明</h2>

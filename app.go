@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,16 +37,17 @@ type application struct {
 type setup struct {
 	profile
 	networkInfo
-	DefaultName    string   `json:"defaultName"`
-	Version        string   `json:"version"`
-	Repo           string   `json:"repo"`
-	UpdateGuard    bool     `json:"updateGuard,omitempty"`
-	Busy           bool     `json:"busy,omitempty"`
-	ConfirmStartup bool     `json:"confirmStartup,omitempty"`
-	Paired         []Device `json:"paired"`
-	ManagerQuality *quality `json:"managerQuality,omitempty"`
-	SSHService     string   `json:"sshService,omitempty"`
-	Code           string   `json:"code,omitempty"`
+	DefaultName    string    `json:"defaultName"`
+	Version        string    `json:"version"`
+	Repo           string    `json:"repo"`
+	UpdateGuard    bool      `json:"updateGuard,omitempty"`
+	Busy           bool      `json:"busy,omitempty"`
+	ConfirmStartup bool      `json:"confirmStartup,omitempty"`
+	Paired         []Device  `json:"paired"`
+	ManagerQuality *quality  `json:"managerQuality,omitempty"`
+	SSHService     string    `json:"sshService,omitempty"`
+	Code           string    `json:"code,omitempty"`
+	Mac            *macTools `json:"mac,omitempty"`
 }
 type edit struct {
 	profile
@@ -158,6 +160,10 @@ func (a *application) selectMode(p profile) error {
 			a.gateway.discover = l.discover
 			a.gateway.execute = l.execute
 			a.gateway.probe = l.probe
+			gw := a.gateway
+			l.mu.Lock()
+			l.onRecover = gw.recoverAfterWake
+			l.mu.Unlock()
 		}
 	}
 	if a.gateway != nil {
@@ -173,10 +179,29 @@ func (a *application) selectMode(p profile) error {
 	}
 	return nil
 }
+func (a *application) notifySystemWake() {
+	a.mu.RLock()
+	l := a.node
+	g := a.gateway
+	a.mu.RUnlock()
+	if l != nil {
+		l.triggerRecovery("system-wake")
+		return
+	}
+	if g != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			g.recoverAfterWake(ctx)
+		}()
+	}
+}
+
 func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 	result := setup{DefaultName: defaultName(), Version: appVersion, Repo: releaseRepo, Paired: []Device{}}
 	result.ConfirmStartup = q.Action == "status" && a.onReady != nil
-	if q.Action == "choose" {
+	switch q.Action {
+	case "choose":
 		if a.serviceMode {
 			release, err := serviceGate(a.dir).enter()
 			if err != nil {
@@ -187,7 +212,31 @@ func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 		if err := a.selectMode(q.profile); err != nil {
 			return result, err
 		}
+	case "mac-autostart-on", "mac-autostart-off", "mac-install-cli", "mac-remove-cli", "mac-install-skill":
+		if runtime.GOOS != "darwin" {
+			return result, errors.New("仅 macOS 支持该系统集成操作")
+		}
+		env, err := currentMacEnv()
+		if err != nil {
+			return result, err
+		}
+		switch q.Action {
+		case "mac-autostart-on":
+			err = env.enableAutostart()
+		case "mac-autostart-off":
+			err = env.disableAutostart()
+		case "mac-install-cli":
+			err = env.installCLI()
+		case "mac-remove-cli":
+			err = env.removeCLI()
+		case "mac-install-skill":
+			_, err = installSkillAt(env.home)
+		}
+		if err != nil {
+			return result, err
+		}
 	}
+	result.Mac = currentMacStatus()
 	a.mu.RLock()
 	result.profile = a.active
 	result.Message = a.notice

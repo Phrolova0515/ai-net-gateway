@@ -115,6 +115,15 @@ func (g *gateway) stop(id string) {
 	}
 }
 
+func (g *gateway) recoverAfterWake(ctx context.Context) {
+	g.mu.Lock()
+	clear(g.samples)
+	g.mu.Unlock()
+	if g.refresh(ctx) == nil {
+		g.measure()
+	}
+}
+
 func (g *gateway) snapshot(agent bool) any {
 	g.mu.Lock()
 	defer g.mu.Unlock()

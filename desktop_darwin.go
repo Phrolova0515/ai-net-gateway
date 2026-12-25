@@ -56,6 +56,15 @@ func desktop(dir, address string, wake, quit <-chan struct{}) error {
 	win.Send(sel("setReleasedWhenClosed:"), false)
 	win.Send(sel("setTitle:"), str("AI Net"))
 	win.Send(sel("center"))
+	// Prevent macOS App Nap from throttling background menu-bar probes and tsnet while still allowing idle system sleep.
+	const nsActivityUserInitiatedAllowingIdleSystemSleep uint64 = 0x00EFFFFF
+	procInfo := class("NSProcessInfo").Send(sel("processInfo"))
+	activity := procInfo.Send(sel("beginActivityWithOptions:reason:"), nsActivityUserInitiatedAllowingIdleSystemSleep, str("AI Net background mesh gateway"))
+	defer func() {
+		if activity != 0 {
+			procInfo.Send(sel("endActivity:"), activity)
+		}
+	}()
 	web := class("WKWebView").Send(sel("alloc")).Send(sel("initWithFrame:configuration:"), frame, class("WKWebViewConfiguration").Send(sel("new")))
 	win.Send(sel("setContentView:"), web)
 	url := class("NSURL").Send(sel("URLWithString:"), str(address))
@@ -80,6 +89,7 @@ func desktop(dir, address string, wake, quit <-chan struct{}) error {
 		delegate, err = objc.RegisterClass("AINetDelegate", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
 			{Cmd: sel("show:"), Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) { darwinOpen() }},
 			{Cmd: sel("exit:"), Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) { darwinExit() }},
+			{Cmd: sel("onWake:"), Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) { triggerSystemWake() }},
 			{Cmd: sel("applicationShouldHandleReopen:hasVisibleWindows:"), Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID, _ bool) bool { darwinOpen(); return true }},
 		})
 		if err != nil {
@@ -88,6 +98,11 @@ func desktop(dir, address string, wake, quit <-chan struct{}) error {
 	}
 	target := objc.ID(delegate).Send(sel("new"))
 	app.Send(sel("setDelegate:"), target)
+	wsCenter := class("NSWorkspace").Send(sel("sharedWorkspace")).Send(sel("notificationCenter"))
+	if wsCenter != 0 {
+		wsCenter.Send(sel("addObserver:selector:name:object:"), target, sel("onWake:"), str("NSWorkspaceDidWakeNotification"), objc.ID(0))
+		defer wsCenter.Send(sel("removeObserver:"), target)
+	}
 	menu := class("NSMenu").Send(sel("new"))
 	item := func(m objc.ID, title, action, key string) objc.ID {
 		return m.Send(sel("addItemWithTitle:action:keyEquivalent:"), str(title), sel(action), str(key))

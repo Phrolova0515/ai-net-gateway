@@ -49,7 +49,7 @@ curl -fsSL https://raw.githubusercontent.com/Phrolova0515/ai-net-gateway/main/in
 | 平台 | 文件 | 启动方式 |
 | --- | --- | --- |
 | **Windows x64** | `ainet.exe` | 直接双击运行（需系统 WebView2 运行时） |
-| **macOS (Apple Silicon)** | `AI-Net-macOS-arm64.zip` | 解压后打开 `AI Net.app` |
+| **macOS (Apple Silicon)** | `AI-Net-macOS-arm64.zip` | 解压后打开 `AI Net.app`，可在顶栏「Mac 集成」一键开启登录自启、全局 `ainet` 命令与 Skill |
 | **Linux x86-64 / ARM64** | `ainet-linux-amd64` / `ainet-linux-arm64` | 推荐使用上方一键脚本，或 `chmod +x` 后直接运行进入菜单 |
 
 ---
@@ -69,7 +69,7 @@ curl -fsSL https://raw.githubusercontent.com/Phrolova0515/ai-net-gateway/main/in
 - **自建 Headscale**：设备注册一次即可。管理员用 `headscale nodes list` 核对管理端 ID 后为其分配 `tag:ainet-manager`（如 `headscale nodes tag -i <管理端ID> -t tag:ainet-manager`，并在策略中放行所需端口）。管理端会自动列出可见的非管理节点，只读检查使用组网 TCP `17810`。
 - **官方 Tailscale**：两端在线后，管理端点 **「+ 配对设备」** 生成 10 分钟有效的配对码，在设备端粘贴即可绑定（仅需组网内 TCP `17810` 互通）。
 - **只读巡检**：在管理端选中设备点 **「授权只读检查」**，即可实时查看 P2P / DERP 路径与延迟，并并行检查系统信息、运行时间与磁盘用量。
-- **人工接管 SSH**：设备端选择允许 SSH，需本机已有监听 `127.0.0.1:22` 的 SSH 服务并放行组网 TCP `17811`。管理端点 **「人工接管」→「打开 SSH 终端」**，核对主机指纹后登录。
+- **人工接管 SSH**：设备端选择允许 SSH，需本机已有监听 `127.0.0.1:22` 的 SSH 服务并放行组网 TCP `17811`。管理端点 **「人工接管」→「打开 SSH 终端」**，核对主机指纹后登录；支持同时打开多台设备的独立终端窗口（拖动、缩放、最小化或一键并排平铺），切换选中设备不会中断已有会话。
 - **一键更新**：点击顶栏版本号即可检查 GitHub 最新正式版，自动校验 Ed25519 签名与 SHA-256 后安全替换，重启生效。
 
 ---
@@ -84,7 +84,7 @@ ainet devices                    # 列出当前可见设备及在线/延迟状�
 ainet check <device-id> system   # 执行只读检查，支持 system | uptime | disk
 ```
 
-仓库内置了配套 Agent Skill：[skills/ainet-gateway/SKILL.md](skills/ainet-gateway/SKILL.md)。安装后可直接用自然语言让 Agent 列出设备并检查指定机器状态。
+仓库内置了配套 Agent Skill：[skills/ainet-gateway/SKILL.md](skills/ainet-gateway/SKILL.md)，可通过 `ainet install-skill`（或在 macOS 顶栏「Mac 集成」面板）一键安装到 `~/.agents/skills/ainet-gateway/`，之后可直接用自然语言让 Agent 列出设备并检查指定机器状态。
 
 > Agent 令牌仅支持白名单只读检查，无法修改配对、触发更新或打开 SSH 终端。内置管理端默认允许首次只读巡检；一旦管理端点击 **「人工接管」** 或 **「撤销授权」**，Agent 将立即被阻止且无法自行恢复权限（包括短暂发现超时后），直到控制台点击 **「交还控制」** 或显式重新授权。所有配对记录保存在用户配置目录的 `AI Net` 文件夹中，授权状态与最近 100 条任务记录仅存于当前会话内存。
 
