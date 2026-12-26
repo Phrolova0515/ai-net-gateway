@@ -206,6 +206,8 @@ type link struct {
 	inviteFails   int
 	expires       time.Time
 	checkSem      chan struct{}
+	execSem       chan struct{}
+	tunnelSem     chan struct{}
 	sshSem        chan struct{}
 	httpServer    *http.Server
 	terminal      net.Listener
@@ -224,8 +226,10 @@ func newLink(p profile, m *tailnet, path string, gate workGate) (*link, error) {
 		probe:    networkProbe(m.local),
 		path:     path,
 		paired:   map[string]Device{},
-		checkSem: make(chan struct{}, maxDeviceChecks),
-		sshSem:   make(chan struct{}, maxSSHForwards),
+		checkSem:  make(chan struct{}, maxDeviceChecks),
+		execSem:   make(chan struct{}, maxDeviceExecs),
+		tunnelSem: make(chan struct{}, maxDeviceTunnels),
+		sshSem:    make(chan struct{}, maxSSHForwards),
 		wakeCh:   make(chan string, 1),
 		pingPeer: func(ctx context.Context, ip netip.Addr) error {
 			reply, err := m.local.Ping(ctx, ip, tailcfg.PingTSMP)
@@ -248,7 +252,7 @@ func newLink(p profile, m *tailnet, path string, gate workGate) (*link, error) {
 		return nil, err
 	}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
-	l.httpServer = &http.Server{Handler: http.HandlerFunc(l.peerRequest), ReadTimeout: 8 * time.Second, WriteTimeout: 16 * time.Second, MaxHeaderBytes: 8192}
+	l.httpServer = &http.Server{Handler: http.HandlerFunc(l.peerRequest), ReadHeaderTimeout: 8 * time.Second, MaxHeaderBytes: 8192}
 	if p.Role == "device" && p.SSH {
 		l.terminal, err = m.listen(terminalPort)
 		if err != nil {
@@ -459,10 +463,27 @@ type peerResult struct {
 }
 
 func (l *link) peerRequest(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" || r.URL.Path != "/" {
+	switch r.URL.Path {
+	case "/exec":
+		l.peerExecRequest(w, r)
+		return
+	case "/fs":
+		l.peerFSRequest(w, r)
+		return
+	case "/tunnel":
+		l.peerTunnelRequest(w, r)
+		return
+	case "/":
+	default:
 		http.NotFound(w, r)
 		return
 	}
+	if r.Method != "POST" {
+		http.NotFound(w, r)
+		return
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(8 * time.Second))
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(16 * time.Second))
 	d, err := l.mesh.identify(r.Context(), r.RemoteAddr)
 	var msg peerMessage
 	if err != nil || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&msg) != nil {

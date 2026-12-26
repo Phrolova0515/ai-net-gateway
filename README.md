@@ -23,7 +23,7 @@
 | 痛点 | AI Net 的解决方式 |
 | --- | --- |
 | **设备分散在不同内网，没有公网 IP，配置内网穿透麻烦** | 内置加密组网（支持 Tailscale 与自建 Headscale），无需另装 VPN 客户端或映射公网端口，优先 P2P 直连并实时显示链路与延迟。 |
-| **想让 AI Agent 协助巡检设备，但不敢把 SSH 密钥和执行权限交给 AI** | 充当安全网关：设备默认锁定，需通过管理端身份验证并按会话授权；Agent 仅持有受限的只读令牌，只能查询白名单状态，拿不到 SSH 凭证也不能执行任意命令。 |
+| **想让 AI Agent 协助操作远端设备，但不敢直接暴露 SSH 密钥或失控执行** | 充当受控安全网关：设备端默认就绪，由管理端统一按设备分配 **「只读」**（巡检/读文件）或 **「完整执行」**（远端命令、文件读写与端口透传），Agent 无法自行提权，所有操作全程记入审计日志。 |
 | **发现异常需要人工排查时，担心自动任务继续并发干扰** | 一键 **「人工接管」** 立即暂停网关派单，直接在内置 SSH 终端核对主机指纹后登录排查；处理完点 **「交还控制」** 即可恢复。 |
 
 ---
@@ -76,17 +76,24 @@ curl -fsSL https://raw.githubusercontent.com/Phrolova0515/ai-net-gateway/main/in
 
 ## 接入 AI Agent（可选）
 
-AI Net 启动时默认会在当前用户的私有配置中生成独立的只读 Agent 会话令牌，本地 Agent 或终端直接执行 CLI 即可自动读取并访问（也可传 `-agents` 在终端打印令牌）：
+AI Net 启动时默认会在当前用户的私有配置中生成独立的 Agent 会话令牌，本地 Agent 或终端直接执行 `ainet` CLI 即可通过内置加密通道操作远端设备（无需系统级 Tailscale 或 SSH 密钥）：
 
 ```bash
-ainet token                      # 输出当前会话的 Agent 令牌
-ainet devices                    # 列出当前可见设备及在线/延迟状态（JSON）
-ainet check <device-id> system   # 执行只读检查，支持 system | uptime | disk
+ainet token                                      # 输出当前会话的 Agent 令牌
+ainet devices                                    # 列出当前可见设备及在线/延迟/权限状态（JSON）
+ainet check <id> system|uptime|disk              # 执行内置只读状态检查
+ainet ls <id> [路径]                             # 浏览远端目录（只读权限可用）
+ainet read <id> <路径>                           # 读取远端文件（只读权限可用）
+ainet exec <id> [--cwd 目录] -- <命令...>        # 跨 Windows/Linux 执行远端命令（需管理端开启「完整执行」）
+ainet write <id> <路径> [--mkdir]                # 原子写入远端文件（需「完整执行」）
+ainet cp <源> <目标>                             # 双向文件传输，如 ainet cp local.txt 7:E:\work\a.txt
+ainet proxy <id> <远端端口>                      # 端口透传（可配合 ssh -o ProxyCommand="ainet proxy 7 22"）
+ainet forward <id> <本地端口>:<远端端口>         # 本机回环端口转发（127.0.0.1）
 ```
 
-仓库内置了配套 Agent Skill：[skills/ainet-gateway/SKILL.md](skills/ainet-gateway/SKILL.md)，可通过 `ainet install-skill`（或在 macOS 顶栏「Mac 集成」面板）一键安装到 `~/.agents/skills/ainet-gateway/`，之后可直接用自然语言让 Agent 列出设备并检查指定机器状态。
+仓库内置了配套 Agent Skill：[skills/ainet-gateway/SKILL.md](skills/ainet-gateway/SKILL.md)，可通过 `ainet install-skill`（或在 macOS 顶栏「Mac 集成」面板）一键安装到 `~/.agents/skills/ainet-gateway/`，之后可直接用自然语言让 Agent 巡检、执行命令、读写文件或建立端口转发。
 
-> Agent 令牌仅支持白名单只读检查，无法修改配对、触发更新或打开 SSH 终端。内置管理端默认允许首次只读巡检；一旦管理端点击 **「人工接管」** 或 **「撤销授权」**，Agent 将立即被阻止且无法自行恢复权限（包括短暂发现超时后），直到控制台点击 **「交还控制」** 或显式重新授权。所有配对记录保存在用户配置目录的 `AI Net` 文件夹中，授权状态与最近 100 条任务记录仅存于当前会话内存。
+> 权限由管理端统一控制：Agent 默认仅能使用只读能力，无法自行升级为 **「完整执行」**、修改配对或触发更新；一旦管理端点击 **「人工接管」**、**「撤销授权」** 或降级为 **「只读」**，该设备上所有运行中的远端命令与端口隧道会立即中止，直到控制台显式恢复。所有配对记录保存在用户配置目录的 `AI Net` 文件夹中，授权状态与最近 100 条任务记录仅存于当前会话内存。
 
 ---
 

@@ -12,6 +12,7 @@ export interface Device {
   ip: string
   os: string
   user: string
+  level?: 'readonly' | 'exec' | ''
   manual: boolean
   revoked?: boolean
   online: boolean
@@ -29,6 +30,12 @@ export function latency(ms?: number) {
   return ms < 1 ? '<1 ms' : Math.round(ms) + ' ms'
 }
 export const checks = { system: '系统信息', uptime: '运行时间', disk: '磁盘用量' }
+export const jobLabels: Record<string, string> = {
+  ...checks,
+  exec: '远端命令',
+  write: '写入文件',
+  tunnel: '端口透传',
+}
 export const statuses = { done: '已完成', running: '运行中', stopped: '已停止', failed: '失败' }
 export type Check = keyof typeof checks
 export interface Job {
@@ -36,7 +43,7 @@ export interface Job {
   device: string
   name: string
   actor: string
-  check: Check
+  check: string
   command: string
   time: string
   status: keyof typeof statuses

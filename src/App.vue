@@ -31,6 +31,7 @@ import BrandMark from './BrandMark.vue'
 import {
   api,
   checks,
+  jobLabels,
   latency,
   routes,
   statuses,
@@ -368,7 +369,7 @@ onUnmounted(() => {
           <ChevronRight /><time>{{
             new Date(j.time).toLocaleTimeString('zh-CN', { hour12: false })
           }}</time>
-          <strong>{{ j.name }}</strong><span>{{ checks[j.check] }}</span
+          <strong>{{ j.name }}</strong><span>{{ jobLabels[j.check] || j.check }}</span
           ><span>{{ j.actor }}</span>
           <span :class="j.status">{{ statuses[j.status] }}</span>
         </summary>
@@ -423,9 +424,23 @@ onUnmounted(() => {
               }}</span>
               <span>{{ d.online ? latency(d.quality?.rttMs) : '' }}</span>
             </span>
-            <span class="grant" :class="{ waiting: !d.user, manual: d.manual }">{{
-              !d.supported ? '不支持' : d.manual ? '人工接管' : d.user ? '已授权' : d.revoked ? '已撤销' : '待授权'
-            }}</span>
+            <span
+              class="grant"
+              :class="{ waiting: !d.user, manual: d.manual, exec: d.user && !d.manual && d.level === 'exec' }"
+              >{{
+                !d.supported
+                  ? '不支持'
+                  : d.manual
+                    ? '人工接管'
+                    : d.user
+                      ? d.level === 'exec'
+                        ? '完整执行'
+                        : '只读'
+                      : d.revoked
+                        ? '已撤销'
+                        : '待授权'
+              }}</span
+            >
             <ChevronRight class="arrow" />
           </button>
           <div v-if="!list.length" class="empty">
@@ -484,7 +499,7 @@ onUnmounted(() => {
             已撤销本次会话授权。在控制台重新授权前，Agent 无法恢复对该设备的只读检查。
           </p>
           <p v-else-if="embedded">
-            内置管理端默认允许已接入的 Agent 对在线设备执行只读检查；如需在控制台直接操作或人工接管，请先授权本次会话。
+            设备端默认开放受控能力，由管理端统一决定权限边界：可授予只读检查（状态巡检与文件读取），或授予完整执行权限（命令执行、文件写入与端口透传）。
           </p>
           <p v-else>允许控制台和已接入的 Agent 在本次会话中检查系统信息、运行时间和磁盘用量。</p>
           <label v-if="!embedded"
@@ -495,11 +510,40 @@ onUnmounted(() => {
               pattern="[a-zA-Z_][a-zA-Z0-9_.\-]{0,62}"
               placeholder="远端已有的账户名"
           /></label>
-          <button class="primary" :disabled="changing || (!embedded && !username)">
+          <div v-if="embedded" class="actions">
+            <button class="primary" type="submit" :disabled="changing">
+              <ShieldCheck />授权只读
+            </button>
+            <button class="outline" type="button" :disabled="changing" @click="control('grant-exec')">
+              <Terminal />授权完整执行
+            </button>
+          </div>
+          <button v-else class="primary" :disabled="changing || !username">
             <ShieldCheck />授权只读检查
           </button>
         </form>
         <template v-else>
+          <div v-if="embedded" class="perm-switch">
+            <span class="perm-label">Agent 权限</span>
+            <div class="perm-seg" role="group" aria-label="Agent 权限等级">
+              <button
+                type="button"
+                :aria-pressed="device.level !== 'exec'"
+                :disabled="changing"
+                @click="device.level === 'exec' && control('grant-readonly')"
+              >
+                只读（检查 / 读文件）
+              </button>
+              <button
+                type="button"
+                :aria-pressed="device.level === 'exec'"
+                :disabled="changing"
+                @click="device.level !== 'exec' && control('grant-exec')"
+              >
+                完整执行（命令 / 写 / 透传）
+              </button>
+            </div>
+          </div>
           <h3><Activity />只读检查</h3>
           <div class="checks">
             <button
@@ -530,7 +574,7 @@ onUnmounted(() => {
             <pre v-if="busy">正在执行检查…</pre>
             <template v-else-if="latest">
               <pre
-                >{{ embedded ? checks[latest.check] : '$ ' + latest.command
+                >{{ embedded ? jobLabels[latest.check] || latest.check : '$ ' + latest.command
                 }}{{ '\n' + latest.output }}</pre>
               <small :class="latest.status"
                 >{{ statuses[latest.status] }} · {{ latest.actor }}</small
@@ -540,7 +584,14 @@ onUnmounted(() => {
           </div>
         </template>
         <div v-if="device.user" class="foot">
-          <span><ShieldCheck />本次会话已授权</span
+          <span
+            ><ShieldCheck />{{
+              embedded
+                ? device.level === 'exec'
+                  ? '本次会话：完整执行权限'
+                  : '本次会话：只读权限'
+                : '本次会话已授权'
+            }}</span
           ><button :disabled="changing" @click="control('revoke')">撤销授权</button>
         </div>
         <button class="unpair" v-if="embedded && !managed" @click="$emit('forget', device)">解除配对</button>

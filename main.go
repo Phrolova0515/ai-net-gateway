@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"embed"
@@ -201,7 +200,7 @@ func launch(dir, path string, p profile, opts launchOptions) error {
 			a.notice = err.Error()
 		}
 	}
-	server := http.Server{Handler: a, ReadTimeout: 10 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second}
+	server := http.Server{Handler: a, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 	defer func() {
 		server.Close()
 		a.mu.Lock()
@@ -321,6 +320,47 @@ func client(args []string, current instance) {
 		fmt.Println(current.Agent)
 		return
 	}
+	key := resolveAgentToken(current)
+	if key == "" {
+		log.Fatal("请设置本次会话的 AINET_AGENT_TOKEN")
+	}
+	switch args[0] {
+	case "exec":
+		if err := runCLIExec(args[1:], current, key); err != nil {
+			log.Fatal(err)
+		}
+		return
+	case "ls":
+		if err := runCLILS(args[1:], current, key); err != nil {
+			log.Fatal(err)
+		}
+		return
+	case "read":
+		if err := runCLIRead(args[1:], current, key); err != nil {
+			log.Fatal(err)
+		}
+		return
+	case "write":
+		if err := runCLIWrite(args[1:], current, key); err != nil {
+			log.Fatal(err)
+		}
+		return
+	case "cp":
+		if err := runCLICp(args[1:], current, key); err != nil {
+			log.Fatal(err)
+		}
+		return
+	case "proxy":
+		if err := runCLIProxy(args[1:], current, key); err != nil {
+			log.Fatal(err)
+		}
+		return
+	case "forward":
+		if err := runCLIForward(args[1:], current, key); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	var r request
 	switch {
 	case len(args) == 1 && args[0] == "devices":
@@ -330,33 +370,9 @@ func client(args []string, current instance) {
 	case len(args) == 3 && args[0] == "check":
 		r = request{Action: "run", Device: args[1], Check: args[2]}
 	default:
-		log.Fatal("ainet token | ainet devices | ainet grant <id> | ainet check <id> system|uptime|disk | ainet install-skill")
+		log.Fatal("ainet token | devices | grant <id> | check <id> system|uptime|disk | exec <id> [--cwd ...] [--] <cmd...> | ls <id> [path] | read <id> <path> | write <id> <path> | cp <src> <dst> | proxy <id> <port> | forward <id> <local>:<remote> | install-skill")
 	}
-	key := os.Getenv("AINET_AGENT_TOKEN")
-	if key == "" {
-		key = current.Agent
-	}
-	if key == "" {
-		log.Fatal("请设置本次会话的 AINET_AGENT_TOKEN")
-	}
-	body, _ := json.Marshal(r)
-	req, _ := http.NewRequest("POST", "http://"+current.Addr+"/api", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
-	c := http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := c.Do(req)
-	if err != nil {
-		log.Fatal("无法连接本机网关，请先启动 AI Net")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		if resp.StatusCode == 401 {
-			log.Fatal("请检查本次会话的 AINET_AGENT_TOKEN")
-		}
-		io.Copy(os.Stderr, resp.Body)
-		os.Exit(1)
-	}
-	data, err := io.ReadAll(resp.Body)
+	data, err := postManagerJSON(current.Addr, key, "/api", r, 30*time.Second)
 	if err != nil {
 		log.Fatal(err)
 	}

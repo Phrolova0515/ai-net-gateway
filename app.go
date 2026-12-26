@@ -101,9 +101,7 @@ func (a *application) stop() {
 		if g.cancelProbes != nil {
 			g.cancelProbes()
 		}
-		for id := range g.running {
-			g.stop(id)
-		}
+		g.stopAll()
 		clear(g.grants)
 		clear(g.revoked)
 		clear(g.manualLocks)
@@ -125,13 +123,8 @@ func (a *application) selectMode(p profile) error {
 			return err
 		}
 	}
-	if a.gateway != nil {
-		a.gateway.mu.Lock()
-		busy := len(a.gateway.running) > 0
-		a.gateway.mu.Unlock()
-		if busy {
-			return errors.New("请先结束任务和终端会话")
-		}
+	if a.gateway != nil && a.gateway.isBusy() {
+		return errors.New("请先结束任务和终端会话")
 	}
 	a.stop()
 	var gate workGate
@@ -244,9 +237,7 @@ func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 	if a.serviceMode && q.Action == "status" {
 		result.UpdateGuard = true
 		if g != nil {
-			g.mu.Lock()
-			result.Busy = len(g.running) != 0
-			g.mu.Unlock()
+			result.Busy = g.isBusy()
 		}
 	}
 	// Keep the selected network alive until both sides have saved the pairing.
@@ -403,14 +394,9 @@ func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			a.mu.RLock()
 			g := a.gateway
 			a.mu.RUnlock()
-			if g != nil {
-				g.mu.Lock()
-				busy := len(g.running) > 0
-				g.mu.Unlock()
-				if busy {
-					http.Error(w, "请先结束运行中的任务和终端会话后再更新", 409)
-					return
-				}
+			if g != nil && g.isBusy() {
+				http.Error(w, "请先结束运行中的任务和终端会话后再更新", 409)
+				return
 			}
 			if !a.updating.CompareAndSwap(false, true) {
 				http.Error(w, "正在下载更新，请稍候", 409)
@@ -443,7 +429,7 @@ func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(res)
-	case "/api", "/terminal":
+	case "/api", "/terminal", "/exec", "/fs", "/tunnel":
 		a.mu.RLock()
 		g, node := a.gateway, a.node
 		a.mu.RUnlock()
@@ -451,12 +437,34 @@ func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "请先选择管理端模式", 409)
 			return
 		}
-		if r.URL.Path == "/terminal" {
+		switch r.URL.Path {
+		case "/terminal":
 			if node == nil {
 				http.NotFound(w, r)
 				return
 			}
 			node.terminalSession(w, r, g, a.owner)
+			return
+		case "/exec":
+			if node == nil {
+				http.Error(w, "仅内置管理端模式支持远端命令执行", 409)
+				return
+			}
+			a.handleExec(w, r, g, node)
+			return
+		case "/fs":
+			if node == nil {
+				http.Error(w, "仅内置管理端模式支持远端文件操作", 409)
+				return
+			}
+			a.handleFS(w, r, g, node)
+			return
+		case "/tunnel":
+			if node == nil {
+				http.Error(w, "仅内置管理端模式支持端口透传", 409)
+				return
+			}
+			node.tunnelSession(w, r, g, a.owner, a.agent)
 			return
 		}
 		handler(g, a.addr, a.owner, a.agent, a.files).ServeHTTP(w, r)

@@ -867,6 +867,46 @@ dialog > .primary {
   gap: 8px;
   flex-shrink: 0;
 }
+.grant.exec {
+  color: var(--green);
+  background: var(--green-soft);
+}
+.perm-switch {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 16px;
+  padding: 11px 12px;
+  border-radius: 13px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--edge-subtle);
+}
+.perm-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.perm-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.perm-seg button {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+}
+.perm-seg button[aria-pressed='true'] {
+  color: var(--ink);
+  background: var(--panel);
+  border-color: var(--edge-subtle);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
 @media (max-width: 850px) {
   .tools .help-button {
     display: none;
