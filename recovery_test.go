@@ -292,6 +292,10 @@ func TestRecoveryLinkEventsAndPolling(t *testing.T) {
 }
 
 func TestRecoveryOfflineWakeThenFastReconnectWithProductionDebounce(t *testing.T) {
+	synctest.Test(t, checkOfflineWakeThenFastReconnect)
+}
+
+func checkOfflineWakeThenFastReconnect(t *testing.T) {
 	mgr := Device{ID: "mgr-1", Name: "MacMini", OS: "darwin", IP: "100.64.0.1", Online: true}
 	m := &recoveryStubMesh{
 		stage:    "NoState",
@@ -320,101 +324,59 @@ func TestRecoveryOfflineWakeThenFastReconnectWithProductionDebounce(t *testing.T
 		},
 	}
 
-	var clockMu sync.Mutex
-	fakeNow := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
-	nowFn := func() time.Time {
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		return fakeNow
-	}
-	advance := func(d time.Duration) {
-		clockMu.Lock()
-		fakeNow = fakeNow.Add(d)
-		clockMu.Unlock()
-	}
-
+	// Keep the production debounce and let polling observe the transitions.
+	// Waiting for rebind alone races the subsequent manager lookup: the stub
+	// could go online halfway through a recovery intended to run offline.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		// Production debounce = 2s, sleep threshold = 15s; short ticker only for test speed.
-		l.watchRecovery(15*time.Millisecond, 15*time.Second, 2*time.Second, nowFn)
+		l.watchRecovery(250*time.Millisecond, 15*time.Second, 2*time.Second, time.Now)
 	}()
-
-	waitFor := func(cond func() bool, msg string) {
+	check := func(d time.Duration, want int32) {
 		t.Helper()
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			if cond() {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
+		time.Sleep(d)
+		synctest.Wait()
+		if got := pings.Load(); got != want {
+			t.Fatalf("after %s: got %d manager probes, want %d, reasons=%v", d, got, want, m.rebinds)
 		}
-		t.Fatal(msg)
 	}
-
-	// Wait one tick so initial offline state is settled.
-	time.Sleep(30 * time.Millisecond)
-
-	// t=0s: Wake while still offline -> initial offline recovery runs, 0 pings because offline.
+	synctest.Wait()
 	l.triggerRecovery("system-wake")
-	waitFor(func() bool { return m.rebindCount() >= 1 }, "initial offline wake recovery did not run")
-	if pings.Load() != 0 {
-		t.Fatalf("expected 0 pings while offline, got %d", pings.Load())
+	check(0, 0)
+	if m.rebindCount() != 1 {
+		t.Fatal("initial offline wake recovery did not run")
 	}
 
-	// t=1s (within 2s debounce): Network recovers online.
-	advance(1 * time.Second)
-	m.mu.Lock()
-	m.infoErr = nil
-	m.stage = "Running"
-	m.ip = "100.64.0.3"
-	m.mu.Unlock()
-
-	// Advance to t=4s across ticks: reconnect MUST probe manager once and NOT duplicate.
-	time.Sleep(35 * time.Millisecond)
-	advance(3 * time.Second)
-	waitFor(func() bool { return pings.Load() == 1 }, "fast offline->online reconnect missed manager probe")
-
-	// Staying online through t=10s must not trigger duplicate reconnect probes.
-	advance(6 * time.Second)
-	time.Sleep(50 * time.Millisecond)
-	if got := pings.Load(); got != 1 {
-		t.Fatalf("expected exactly 1 probe after reconnect, got %d", got)
+	// The first online poll must probe even inside the offline wake's debounce.
+	check(time.Second, 0)
+	setNetwork := func(err error) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.infoErr = err
+		m.stage = "Running"
+		m.ip = "100.64.0.3"
 	}
+	setNetwork(nil)
+	check(250*time.Millisecond, 1)
+	check(9*time.Second-250*time.Millisecond, 1)
 
-	// Also test online wake followed by rapid flap within 2s debounce: deferred reconnect must fire once after debounce.
-	advance(3 * time.Second)
+	// After an online wake, a rapid flap must instead wait until the deadline.
+	check(3*time.Second, 1)
 	l.triggerRecovery("system-wake")
-	waitFor(func() bool { return pings.Load() == 2 }, "online wake did not probe")
-
-	advance(500 * time.Millisecond)
-	m.mu.Lock()
-	m.infoErr = errors.New("brief drop")
-	m.mu.Unlock()
-	time.Sleep(35 * time.Millisecond)
-
-	advance(500 * time.Millisecond) // t=+1s since online wake (< 2s debounce)
-	m.mu.Lock()
-	m.infoErr = nil
-	m.stage = "Running"
-	m.mu.Unlock()
-	time.Sleep(35 * time.Millisecond)
-	if got := pings.Load(); got != 2 {
-		t.Fatalf("expected flap reconnect within 2s of online wake to wait for debounce, got %d pings", got)
-	}
-
-	advance(1500 * time.Millisecond) // t=+2.5s (> 2s debounce)
-	waitFor(func() bool { return pings.Load() == 3 }, "deferred reconnect did not fire after debounce elapsed")
-	advance(5 * time.Second)
-	time.Sleep(45 * time.Millisecond)
-	if got := pings.Load(); got != 3 {
-		t.Fatalf("deferred reconnect fired more than once: got %d pings", got)
-	}
+	check(0, 2)
+	check(500*time.Millisecond, 2)
+	setNetwork(errors.New("brief drop"))
+	check(500*time.Millisecond, 2)
+	setNetwork(nil)
+	check(time.Second-time.Nanosecond, 2)
+	check(time.Nanosecond, 3)
+	check(5*time.Second, 3)
 
 	cancel()
+	synctest.Wait()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	default:
 		t.Fatal("watchRecovery did not exit on cancel")
 	}
 }
