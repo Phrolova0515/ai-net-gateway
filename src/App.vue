@@ -28,6 +28,7 @@ import {
   LayoutGrid,
 } from '@lucide/vue'
 import BrandMark from './BrandMark.vue'
+import RemoteDesktop from './RemoteDesktop.vue'
 import {
   api,
   checks,
@@ -36,6 +37,8 @@ import {
   routes,
   statuses,
   type Check as CheckType,
+  post,
+  type StreamOptions,
   type State,
   type Device,
   type Job,
@@ -261,13 +264,15 @@ async function sync(action = 'state') {
     else polling = false
   }
 }
-async function control(action: string) {
+async function control(action: string, stream?: StreamOptions) {
   if (!device.value) return
   changing.value = true
   error.value = ''
   revision++
   try {
-    state.value = await api<State>(action, device.value.id, props.embedded ? 'local' : username.value)
+    state.value = await post<State>('/api', {
+      action, device: device.value.id, user: props.embedded ? 'local' : username.value, stream,
+    })
     username.value = ''
   } catch (e) {
     notify(e)
@@ -411,7 +416,7 @@ onUnmounted(() => {
               ><span class="glyph"><component :is="icon(d)" /></span
               ><span
                 ><strong :title="d.name">{{ d.name }}</strong
-                ><small>{{ d.os || '未知系统' }}</small></span
+                ><small>{{ d.os || '未知系统' }}{{ d.desktop ? ' · 桌面通道已打开' : '' }}</small></span
               ></span
             >
             <code :title="d.ip">{{ d.ip }}</code>
@@ -460,6 +465,14 @@ onUnmounted(() => {
             <code>{{ device.user && !embedded ? device.user + '@' : '' }}{{ device.ip }}</code>
           </div>
         </div>
+        <slot name="receive" :device="device" />
+        <RemoteDesktop
+          v-if="embedded && device.supported && device.online && device.user"
+          :key="device.id"
+          :device="device"
+          :disabled="changing || state.devices.some(d => !!d.desktop)"
+          @control="control"
+        />
         <div v-if="!device.supported || !device.online" class="empty">
           <Unplug />{{ device.online ? '暂不支持该系统的检查命令' : '设备离线，暂时无法执行任务' }}
         </div>
@@ -471,7 +484,7 @@ onUnmounted(() => {
           <p v-else>
             网关已暂停向这台设备派发任务。{{
               embedded
-                ? '请确认设备端已允许 SSH 终端，且本机 SSH 服务已启动。'
+                ? '可通过远程桌面或 SSH 终端操作设备。'
                 : '请在本机终端中执行下方命令，退出 SSH 后再交还控制。'
             }}
           </p>
@@ -645,8 +658,7 @@ onUnmounted(() => {
       这里列出 Headscale 可见的非管理节点。在线仅表示组网在线，设备需运行 AI Net 设备端才能接受检查或转发 SSH。
     </p>
     <p v-else>
-      在管理端生成配对码，在设备端输入。配对后在管理端选择设备，授权本次只读检查。设备端允许 SSH
-      连接后，人工接管时可以打开终端。
+      在管理端生成配对码，在设备端输入。配对后在管理端选择设备，授权本次只读检查。可直接连接远程桌面，Agent 会继续工作。如需暂停 Agent 或使用 SSH 终端，点「人工接管」。
     </p>
     <h3>Agent 调用</h3>
     <p>

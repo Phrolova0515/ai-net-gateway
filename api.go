@@ -21,10 +21,11 @@ func equalBearer(header, token string) bool {
 }
 
 type request struct {
-	Action string `json:"action"`
-	Device string `json:"device"`
-	User   string `json:"user"`
-	Check  string `json:"check"`
+	Action string        `json:"action"`
+	Device string        `json:"device"`
+	User   string        `json:"user"`
+	Check  string        `json:"check"`
+	Stream streamOptions `json:"stream,omitempty"`
 }
 
 func handler(g *gateway, host, owner, agent string, files http.Handler) http.Handler {
@@ -66,6 +67,12 @@ func handler(g *gateway, host, owner, agent string, files http.Handler) http.Han
 		var result any
 		var err error
 		switch req.Action {
+		case "desktop-pair", "desktop-start":
+			if err = g.refresh(ctx); err == nil {
+				err = g.startDesktop(ctx, req.Device, req.Action, req.Stream)
+			}
+		case "desktop-stop":
+			err = g.stopDesktop(req.Device)
 		case "state":
 		case "refresh":
 			if g.refresh(ctx) == nil && !isAgent {

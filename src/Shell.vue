@@ -24,8 +24,9 @@ import {
   Terminal,
 } from '@lucide/vue'
 import App from './App.vue'
+import RemoteDesktop from './RemoteDesktop.vue'
 import BrandMark from './BrandMark.vue'
-import { latency, post, routes, type Device, type UpdateInfo } from './api'
+import { latency, post, routes, type Device, type StreamOptions, type UpdateInfo } from './api'
 import { theme, toggleTheme } from './theme'
 
 type Role = 'manager' | 'device' | 'external' | ''
@@ -48,6 +49,13 @@ type Setup = {
   name: string
   control: string
   ssh: boolean
+  desktop: boolean
+  desktopPeer?: string
+  desktopControl?: boolean
+  desktopPermit?: string
+  desktopTarget?: string
+  desktopMode?: Device['desktop']
+  desktopError?: string
   stage: string
   login: string
   ip: string
@@ -71,6 +79,28 @@ const role = ref<Role>('')
 const name = ref('')
 const control = ref('')
 const allowSSH = ref(false)
+const allowDesktop = ref(false)
+const desktopControl = ref(false)
+const selectedManager = ref('')
+const targetManager = computed(() => {
+  const state = data.value
+  if (!state?.desktopControl) return
+  const id = state.desktopMode ? state.desktopTarget : selectedManager.value
+  const manager = id ? state.paired.find(d => d.id === id) : state.paired[0]
+  if (!manager) return
+  return {
+    ...manager,
+    desktop: state.desktopMode,
+    desktopError: state.desktopTarget === manager.id ? state.desktopError : undefined,
+    quality: manager.id === state.paired[0]?.id ? state.managerQuality : undefined,
+  }
+})
+function connectManager(action: string, stream?: StreamOptions) {
+  const id = targetManager.value?.id
+  if (!id) return
+  selectedManager.value = id
+  update(action, { id, stream })
+}
 const editing = ref(false)
 const consoleSession = ref(0)
 const code = ref('')
@@ -192,6 +222,9 @@ function select(next: Role) {
   role.value = next
   name.value = data.value?.name || data.value?.defaultName || 'ainet'
   control.value = data.value?.control || ''
+  allowDesktop.value = next === data.value?.role && !!data.value?.desktop
+  desktopControl.value = next === 'device' && !!data.value?.desktopControl
+  selectedManager.value = ''
   allowSSH.value = next === 'device' && !!data.value?.ssh
   error.value = ''
 }
@@ -201,6 +234,8 @@ function choose() {
     name: name.value.trim().toLowerCase(),
     control: control.value.trim().replace(/\/+$/, ''),
     ssh: allowSSH.value,
+    desktop: allowDesktop.value,
+    desktopControl: desktopControl.value,
   })
 }
 function settings() {
@@ -333,6 +368,20 @@ onUnmounted(() => clearInterval(timer))
         <Download />{{ updateLabel }}<i v-if="updateInfo?.available" />
       </button>
       <button class="mode-settings" @click="settings"><Settings2 />切换模式</button>
+      <button v-if="data?.desktopPermit" class="mode-settings" :disabled="pending" @click="update('disconnect-desktop')">
+        {{ data.desktopPeer ? '断开桌面 · ' + data.desktopPeer : '撤回本机桌面授权' }}
+      </button>
+      <template #receive="{ device }">
+        <div v-if="data?.desktop" class="prop-row">
+          <span>本机桌面</span>
+          <button v-if="data.desktopPermit === device.id" class="link" :disabled="pending" @click="update('disconnect-desktop')">
+            {{ data.desktopPeer ? '断开并撤回授权' : '已允许这台设备 · 撤回' }}
+          </button>
+          <button v-else class="link" :disabled="pending || !device.online || !!data.desktopPermit" @click="update('permit-desktop', { id: device.id })">
+            {{ data.desktopPermit ? '已授权其他设备' : '允许这台设备连接本机（重启失效）' }}
+          </button>
+        </div>
+      </template>
       <template #pair v-if="data?.role === 'manager' && !data.managed"
         ><button class="primary add" :disabled="pending" @click="update('issue')">
           <Plus />配对设备
@@ -391,7 +440,7 @@ onUnmounted(() => clearInterval(timer))
           <button class="panel choice" @click="select('manager')">
             <span class="hero-icon"><MonitorCog /></span>
             <h2>管理端</h2>
-            <p>管理设备、运行检查或打开 SSH 终端。</p>
+            <p>管理设备、远程桌面与 SSH 终端。</p>
             <span class="cta">管理其他设备<ArrowRight /></span>
           </button>
           <button class="panel choice secondary" @click="select('device')">
@@ -412,6 +461,14 @@ onUnmounted(() => clearInterval(timer))
         <label v-if="role === 'device'" class="checkline"
           ><input v-model="allowSSH" type="checkbox" />允许已授权的管理端连接本机 SSH 服务</label
         >
+        <label class="checkline">
+          <input v-model="allowDesktop" type="checkbox" />
+          {{ role === 'manager' ? '允许指定设备控制本机桌面（需在设备详情中授权）' : '允许已授权的管理端通过 Sunshine 查看桌面和控制键鼠' }}
+        </label>
+        <label v-if="role === 'device'" class="checkline">
+          <input v-model="desktopControl" type="checkbox" />
+          允许从本机连接管理端桌面（需安装 Moonlight）
+        </label>
         <details :open="!!control">
           <summary>使用自建 Headscale</summary>
           <label
@@ -500,6 +557,14 @@ onUnmounted(() => clearInterval(timer))
             }}</span>
           </div>
           <div class="prop-row">
+            <span>远程桌面</span>
+            <span v-if="!data.desktop" class="pill muted-pill">未允许</span>
+            <div v-else class="ssh-test">
+              <span class="prop-val">{{ data.desktopPeer ? '通道已打开 · ' + data.desktopPeer : '已允许 · 需启动 Sunshine' }}</span>
+              <button v-if="data.desktopPeer" class="link" :disabled="pending" @click="update('disconnect-desktop')">断开连接</button>
+            </div>
+          </div>
+          <div class="prop-row">
             <span>SSH 交互终端</span>
             <span v-if="!data.ssh" class="pill muted-pill">未允许</span>
             <div v-else class="ssh-test">
@@ -524,6 +589,17 @@ onUnmounted(() => clearInterval(timer))
           </div>
         </div>
 
+        <div v-if="data.desktopControl && data.paired.length">
+          <label class="prop-row">连接管理端桌面
+            <select :value="targetManager?.id || ''" :disabled="pending || !!data.desktopMode"
+              @change="selectedManager = ($event.target as HTMLSelectElement).value">
+              <option disabled value="">请选择管理端</option>
+              <option v-for="d in data.paired" :key="d.id" :value="d.id">{{ d.name }} · {{ d.ip }}</option>
+            </select>
+          </label>
+          <RemoteDesktop v-if="targetManager" :key="targetManager.id" :device="targetManager" reverse
+            :disabled="pending || stale || !targetManager.online || !!data.desktopPeer" @control="connectManager" />
+        </div>
         <div class="node-foot">
           <span v-if="data.managed" class="prop-dim">
             {{ stale ? '组网状态待刷新' : '已注册，无需配对。管理端需由 Headscale 分配 tag:ainet-manager。' }}

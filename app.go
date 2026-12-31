@@ -48,14 +48,20 @@ type setup struct {
 	SSHService     string    `json:"sshService,omitempty"`
 	Code           string    `json:"code,omitempty"`
 	Mac            *macTools `json:"mac,omitempty"`
+	DesktopPeer    string    `json:"desktopPeer,omitempty"`
+	DesktopPermit  string    `json:"desktopPermit,omitempty"`
+	DesktopTarget  string    `json:"desktopTarget,omitempty"`
+	DesktopMode    string    `json:"desktopMode,omitempty"`
+	DesktopError   string    `json:"desktopError,omitempty"`
 }
 type edit struct {
 	profile
-	Action    string `json:"action"`
-	Code      string `json:"code"`
-	ID        string `json:"id"`
-	URL       string `json:"url"`
-	Selection string `json:"selection"`
+	Action    string        `json:"action"`
+	Code      string        `json:"code"`
+	ID        string        `json:"id"`
+	URL       string        `json:"url"`
+	Selection string        `json:"selection"`
+	Stream    streamOptions `json:"stream"`
 }
 
 var invalidName = regexp.MustCompile("[^a-z0-9-]+")
@@ -94,6 +100,9 @@ func validControlURL(raw string) bool {
 	return err == nil && port > 0
 }
 func (a *application) profileFile() string { return filepath.Join(a.dir, "profile.json") }
+func (a *application) networkDir(p profile) string {
+	return filepath.Join(a.dir, fmt.Sprintf("%s-%x", p.Role, sha256.Sum256([]byte(p.Control))))
+}
 func (a *application) stop() {
 	if g := a.gateway; g != nil {
 		g.mu.Lock()
@@ -115,6 +124,10 @@ func (a *application) stop() {
 	a.node = nil
 	a.notice = ""
 }
+func (a *application) busyLocked() bool {
+	return (a.gateway != nil && a.gateway.isBusy()) || (a.node != nil && a.node.desktop.busy())
+}
+
 func (a *application) selectMode(p profile) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -123,8 +136,8 @@ func (a *application) selectMode(p profile) error {
 			return err
 		}
 	}
-	if a.gateway != nil && a.gateway.isBusy() {
-		return errors.New("请先结束任务和终端会话")
+	if a.busyLocked() {
+		return errors.New("请先结束任务、终端和远程桌面会话")
 	}
 	a.stop()
 	var gate workGate
@@ -136,7 +149,7 @@ func (a *application) selectMode(p profile) error {
 	case "external":
 		a.gateway = newGateway()
 	default:
-		dir := filepath.Join(a.dir, fmt.Sprintf("%s-%x", p.Role, sha256.Sum256([]byte(p.Control))))
+		dir := a.networkDir(p)
 		m, err := startNetwork(dir, p)
 		if err != nil {
 			return fmt.Errorf("无法启动内置组网：%w", err)
@@ -152,6 +165,7 @@ func (a *application) selectMode(p profile) error {
 			a.gateway.autoAgent = true
 			a.gateway.discover = l.discover
 			a.gateway.execute = l.execute
+			a.gateway.desktopLink = l
 			a.gateway.probe = l.probe
 			gw := a.gateway
 			l.mu.Lock()
@@ -236,13 +250,11 @@ func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 	l, g := a.node, a.gateway
 	if a.serviceMode && q.Action == "status" {
 		result.UpdateGuard = true
-		if g != nil {
-			result.Busy = g.isBusy()
-		}
+		result.Busy = a.busyLocked()
 	}
 	// Keep the selected network alive until both sides have saved the pairing.
 	switch q.Action {
-	case "pair", "forget", "issue", "cancel":
+	case "pair", "forget", "issue", "cancel", "desktop-pair", "desktop-start", "desktop-stop", "permit-desktop", "disconnect-desktop":
 		defer a.mu.RUnlock()
 	default:
 		a.mu.RUnlock()
@@ -261,6 +273,40 @@ func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 			return result, errors.New("设备端未允许 SSH")
 		}
 		result.SSHService = localSSHStatus(ctx, "127.0.0.1:22")
+	case "desktop-pair", "desktop-start", "desktop-stop":
+		err = l.controlDesktop(ctx, q)
+	case "permit-desktop":
+		if l.Role != "manager" || !l.Desktop || q.ID == "" {
+			return result, errors.New("请在管理端启用本机桌面并选择设备")
+		}
+		_, peers, e := l.list(ctx)
+		if e != nil {
+			return result, e
+		}
+		var target Device
+		for _, d := range peers {
+			if d.ID == q.ID && d.Online {
+				target = d
+				break
+			}
+		}
+		if target.ID == "" || !l.allowed(ctx, target) {
+			return result, errors.New("请选择已配对或可见的在线设备")
+		}
+		l.desktop.mu.Lock()
+		if l.desktop.permitted != "" && l.desktop.permitted != q.ID {
+			l.desktop.mu.Unlock()
+			return result, errors.New("请先撤回另一台设备的桌面授权")
+		}
+		l.desktop.permitted = q.ID
+		l.desktop.mu.Unlock()
+	case "disconnect-desktop":
+		l.desktop.mu.Lock()
+		l.desktop.permitted = ""
+		if s := l.desktop.active; s != nil {
+			s.cancel()
+		}
+		l.desktop.mu.Unlock()
 	case "forget":
 		err = l.forget(q.ID)
 		if err == nil && g != nil {
@@ -282,6 +328,13 @@ func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 	if l.Role == "device" {
 		result.ManagerQuality = l.managerQuality(result.Paired)
 	}
+	l.desktop.mu.Lock()
+	result.DesktopPermit = l.desktop.permitted
+	result.DesktopTarget, result.DesktopMode, result.DesktopError = l.desktop.target, l.desktop.mode, l.desktop.lastError
+	if s := l.desktop.active; s != nil && s.ctx.Err() == nil {
+		result.DesktopPeer = s.peer.IP
+	}
+	l.desktop.mu.Unlock()
 	l.mu.Lock()
 	if l.invite != "" && time.Now().Before(l.expires) {
 		result.Code = result.IP + "/" + l.invite
@@ -392,10 +445,10 @@ func (a *application) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			a.mu.RLock()
-			g := a.gateway
+			busy := a.busyLocked()
 			a.mu.RUnlock()
-			if g != nil && g.isBusy() {
-				http.Error(w, "请先结束运行中的任务和终端会话后再更新", 409)
+			if busy {
+				http.Error(w, "请先结束任务、终端和远程桌面会话后再更新", 409)
 				return
 			}
 			if !a.updating.CompareAndSwap(false, true) {

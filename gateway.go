@@ -26,12 +26,15 @@ func effectiveLevel(a access) string {
 	}
 	return "readonly"
 }
+
 type entry struct {
 	Device
 	access
-	Busy      bool     `json:"busy"`
-	Supported bool     `json:"supported"`
-	Quality   *quality `json:"quality,omitempty"`
+	Desktop      string   `json:"desktop,omitempty"`
+	DesktopError string   `json:"desktopError,omitempty"`
+	Busy         bool     `json:"busy"`
+	Supported    bool     `json:"supported"`
+	Quality      *quality `json:"quality,omitempty"`
 }
 type job struct {
 	Seq     int       `json:"seq"`
@@ -65,6 +68,11 @@ type gateway struct {
 	history        []*job
 	seq            int
 	warning        string
+	desktopLink    *link
+	desktop        *desktopSession
+	desktopID      string
+	desktopMode    string
+	desktopError   string
 }
 
 func newGateway() *gateway {
@@ -98,6 +106,11 @@ func (g *gateway) refresh(ctx context.Context) error {
 		g.warning = err.Error()
 		if len(g.grants) > 0 {
 			g.warning += " 设备授权已清除，请在重新连接后再次授权。"
+		}
+	}
+	if s := g.desktop; s != nil {
+		if current, ok := g.find(s.peer.ID); !ok || !current.Online || current.IP != s.peer.IP {
+			s.cancel()
 		}
 	}
 	for id := range g.grants {
@@ -144,7 +157,7 @@ func (g *gateway) stop(id string) {
 func (g *gateway) isBusy() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if len(g.running) > 0 {
+	if g.desktop != nil || len(g.running) > 0 {
 		return true
 	}
 	for _, m := range g.sessions {
@@ -156,6 +169,9 @@ func (g *gateway) isBusy() bool {
 }
 
 func (g *gateway) stopAll() {
+	if g.desktop != nil {
+		g.desktop.cancel()
+	}
 	for id := range g.running {
 		g.stop(id)
 	}
@@ -192,6 +208,9 @@ func (g *gateway) snapshot(agent bool) any {
 		}
 		busy := g.running[d.ID] != nil || len(g.sessions[d.ID]) > 0
 		row := entry{Device: d, access: a, Busy: busy, Supported: command(d.OS, "system") != ""}
+		if !agent && d.ID == g.desktopID {
+			row.Desktop, row.DesktopError = g.desktopMode, g.desktopError
+		}
 		if q := g.samples[d]; d.Online && q != nil && time.Since(q.Measured) < time.Minute {
 			copyQ := *q
 			row.Quality = &copyQ
@@ -285,6 +304,12 @@ func (g *gateway) modeFor(id, action, user string, byAgent bool) error {
 		a.Level = "readonly"
 		g.grants[id] = a
 	case "revoke":
+		if g.desktopLink != nil {
+			g.desktopLink.desktop.withdraw(id)
+		}
+		if s := g.desktop; s != nil && s.peer.ID == id {
+			s.cancel()
+		}
 		g.stop(id)
 		delete(g.grants, id)
 		delete(g.manualLocks, id)

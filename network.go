@@ -24,10 +24,12 @@ import (
 )
 
 type profile struct {
-	Role    string `json:"role"`
-	Name    string `json:"name"`
-	Control string `json:"control"`
-	SSH     bool   `json:"ssh"`
+	Role           string `json:"role"`
+	Name           string `json:"name"`
+	Control        string `json:"control"`
+	SSH            bool   `json:"ssh"`
+	Desktop        bool   `json:"desktop"`
+	DesktopControl bool   `json:"desktopControl,omitempty"`
 }
 
 const managerTag = "tag:ainet-manager"
@@ -58,10 +60,14 @@ type tailnet struct {
 }
 
 func startNetwork(dir string, p profile) (*tailnet, error) {
+	return startNetworkWithKey(dir, p, "")
+}
+
+func startNetworkWithKey(dir string, p profile, key string) (*tailnet, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	s := &tsnet.Server{Dir: dir, Hostname: p.Name, ControlURL: p.Control, UserLogf: func(string, ...any) {}}
+	s := &tsnet.Server{Dir: dir, AuthKey: key, Hostname: p.Name, ControlURL: p.Control, UserLogf: func(string, ...any) {}}
 	lc, err := s.LocalClient()
 	if err != nil {
 		return nil, err
@@ -148,12 +154,18 @@ func (t *tailnet) dial(ctx context.Context, d Device, port string) (net.Conn, er
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range peers {
-		if n.Stage == "Running" && p.ID == d.ID && p.IP == d.IP && p.Online {
-			return t.server.Dial(ctx, "tcp", net.JoinHostPort(p.IP, port))
-		}
+	if onlinePeer(n, peers, d) {
+		return t.server.Dial(ctx, "tcp", net.JoinHostPort(d.IP, port))
 	}
 	return nil, errors.New("组网身份或在线状态已变更，请刷新")
+}
+func onlinePeer(n networkInfo, peers []Device, d Device) bool {
+	for _, p := range peers {
+		if n.Stage == "Running" && p.ID == d.ID && p.IP == d.IP && p.Online {
+			return true
+		}
+	}
+	return false
 }
 func (t *tailnet) close() { t.server.Close() }
 
@@ -211,6 +223,7 @@ type link struct {
 	sshSem        chan struct{}
 	httpServer    *http.Server
 	terminal      net.Listener
+	desktop       desktopHost
 	ctx           context.Context
 	cancel        context.CancelFunc
 	wakeCh        chan string
@@ -220,17 +233,17 @@ type link struct {
 
 func newLink(p profile, m *tailnet, path string, gate workGate) (*link, error) {
 	l := &link{
-		gate:     gate,
-		profile:  p,
-		mesh:     m,
-		probe:    networkProbe(m.local),
-		path:     path,
-		paired:   map[string]Device{},
+		gate:      gate,
+		profile:   p,
+		mesh:      m,
+		probe:     networkProbe(m.local),
+		path:      path,
+		paired:    map[string]Device{},
 		checkSem:  make(chan struct{}, maxDeviceChecks),
 		execSem:   make(chan struct{}, maxDeviceExecs),
 		tunnelSem: make(chan struct{}, maxDeviceTunnels),
 		sshSem:    make(chan struct{}, maxSSHForwards),
-		wakeCh:   make(chan string, 1),
+		wakeCh:    make(chan string, 1),
 		pingPeer: func(ctx context.Context, ip netip.Addr) error {
 			reply, err := m.local.Ping(ctx, ip, tailcfg.PingTSMP)
 			if err != nil {
@@ -261,6 +274,18 @@ func newLink(p profile, m *tailnet, path string, gate workGate) (*link, error) {
 			return nil, err
 		}
 		go l.forwardSSH()
+	}
+	if p.Desktop {
+		l.desktop.listener, err = m.listen(desktopPort)
+		if err != nil {
+			ln.Close()
+			if l.terminal != nil {
+				l.terminal.Close()
+			}
+			l.cancel()
+			return nil, err
+		}
+		go l.serveDesktop(l.desktop.listener, gameStream)
 	}
 	if p.Role == "device" && (p.Control != "" || len(l.paired) == 1) {
 		go l.resumeManager(m.local)
@@ -317,6 +342,9 @@ func (l *link) close() {
 	l.httpServer.Close()
 	if l.terminal != nil {
 		l.terminal.Close()
+	}
+	if l.desktop.listener != nil {
+		l.desktop.listener.Close()
 	}
 	l.mesh.close()
 }
@@ -378,7 +406,11 @@ func (l *link) forget(id string) error {
 	if !ok {
 		return errors.New("没有该配对")
 	}
-	return l.update(d, true)
+	if err := l.update(d, true); err != nil {
+		return err
+	}
+	l.desktop.withdraw(id)
+	return nil
 }
 func (l *link) visible(n networkInfo, d Device) bool {
 	if n.Stage != "Running" || n.IP == "" || d.ID == "" || d.IP == "" {
@@ -464,6 +496,23 @@ type peerResult struct {
 
 func (l *link) peerRequest(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
+	case "/desktop-status":
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		peer, err := l.mesh.identify(r.Context(), r.RemoteAddr)
+		if err != nil || !l.allowed(r.Context(), peer) {
+			http.Error(w, "设备未授权", http.StatusForbidden)
+			return
+		}
+		status := "disabled"
+		if l.Desktop {
+			status = "enabled"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(peerResult{Output: status})
+		return
 	case "/exec":
 		l.peerExecRequest(w, r)
 		return
@@ -547,11 +596,15 @@ func (l *link) peerRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (l *link) call(ctx context.Context, d Device, msg peerMessage) (string, error) {
+	return l.peerCall(ctx, d, "/", msg)
+}
+
+func (l *link) peerCall(ctx context.Context, d Device, path string, msg peerMessage) (string, error) {
 	client := &http.Client{Timeout: 14 * time.Second, Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return l.mesh.dial(ctx, d, peerPort)
 	}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	b, _ := json.Marshal(msg)
-	req, _ := http.NewRequestWithContext(ctx, "POST", "http://ainet.internal/", bytes.NewReader(b))
+	req, _ := http.NewRequestWithContext(ctx, "POST", "http://ainet.internal"+path, bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -574,6 +627,15 @@ func (l *link) call(ctx context.Context, d Device, msg peerMessage) (string, err
 	return result.Output, nil
 }
 
+func parsePairCode(code string) (netip.Addr, string, error) {
+	ip, secret, ok := strings.Cut(strings.TrimSpace(code), "/")
+	addr, err := netip.ParseAddr(ip)
+	if !ok || err != nil || len(secret) != 26 {
+		return netip.Addr{}, "", errors.New("请粘贴完整配对码")
+	}
+	return addr, secret, nil
+}
+
 func (l *link) pair(ctx context.Context, code string) error {
 	if l.Control != "" {
 		return errManaged
@@ -581,10 +643,9 @@ func (l *link) pair(ctx context.Context, code string) error {
 	if l.Role != "device" {
 		return errors.New("请在设备端输入配对码")
 	}
-	ip, secret, ok := strings.Cut(strings.TrimSpace(code), "/")
-	addr, err := netip.ParseAddr(ip)
-	if !ok || err != nil || len(secret) != 26 {
-		return errors.New("请粘贴完整配对码")
+	addr, secret, err := parsePairCode(code)
+	if err != nil {
+		return err
 	}
 	_, peers, err := l.mesh.info(ctx)
 	if err != nil {

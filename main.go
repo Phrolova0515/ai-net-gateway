@@ -91,9 +91,12 @@ func main() {
 	if runtime.GOOS == "linux" {
 		flag.BoolVar(&service, "service", false, "由 systemd 使用已保存的配置启动")
 	}
+	enroll := flag.Bool("enroll", false, "从标准输入读取 JSON，首次自动注册设备后退出")
 	role := flag.String("mode", "", "manager / device")
 	name := flag.String("name", defaultName(), "组网名称")
 	control := flag.String("control", "", "Headscale HTTPS 地址")
+	desktop := flag.Bool("desktop", false, "允许通过 Sunshine 控制本机桌面，管理端还需指定设备")
+	desktopControl := flag.Bool("desktop-control", false, "允许设备端通过 Moonlight 连接管理端桌面")
 	terminal := flag.Bool("ssh", false, "允许已授权的管理端连接本机 SSH 服务")
 	live := flag.Bool("live", false, "使用外部 Tailscale 客户端")
 	agents := flag.Bool("agents", false, "生成 Agent 会话令牌")
@@ -111,6 +114,18 @@ func main() {
 			return
 		}
 		dir = filepath.Join(base, "AI Net")
+	}
+	if *enroll {
+		if flag.NFlag() != 1 || flag.NArg() != 0 {
+			log.Fatal("-enroll 需单独使用，请通过标准输入提供注册信息")
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
+		defer stop()
+		if err := enrollDevice(ctx, dir, os.Stdin); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("设备入网成功，后续启动 AI Net 将复用已保存的设备身份")
+		return
 	}
 	path := filepath.Join(dir, "instance.json")
 	if service && (flag.NFlag() != 1 || flag.NArg() != 0) {
@@ -135,7 +150,7 @@ func main() {
 	}
 	var p profile
 	if *role != "" {
-		p = profile{*role, *name, *control, *terminal}
+		p = profile{Role: *role, Name: *name, Control: *control, SSH: *terminal, Desktop: *desktop, DesktopControl: *desktopControl}
 	}
 	if *live {
 		p = profile{Role: "external"}

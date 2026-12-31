@@ -6,7 +6,7 @@
 
 **面向多设备与 AI Agent 的安全跨网桌面网关**
 
-把分散在不同网络的电脑、开发板与服务器安全串起来：让 AI 只能在授权边界内做只读巡检，异常时由你一键接管 SSH 排障。
+把分散在不同网络的电脑、开发板与服务器安全串起来：让 AI 只能在授权边界内做只读巡检，异常时由你接管 SSH 或远程桌面排障。
 
 <br />
 
@@ -64,6 +64,30 @@ curl -fsSL https://raw.githubusercontent.com/Phrolova0515/ai-net-gateway/main/in
 
 <img src="docs/welcome.png" alt="AI Net 首次角色选择" width="880" />
 
+#### 批量部署时自动加入网络
+
+新设备第一次运行前，可以让部署工具把注册信息通过标准输入交给 `ainet -enroll`。该命令只初始化设备端，成功后退出。用同一系统用户和配置目录正常启动 AI Net 即可上线。部署脚本可连续执行以下两步（Linux / macOS）。
+
+```sh
+ainet -enroll < /run/secrets/ainet-device.json && ainet -headless
+```
+
+Windows PowerShell 可用 `Get-Content -Raw .\device.json | .\ainet.exe -enroll`，成功后运行 `.\ainet.exe`。示例中的文件应由部署工具临时挂载，仅设备运行账户可读，用完移除。也可以直接从密钥管理工具通过管道传入 JSON。
+
+**自建 Headscale** 可用以下格式，省略 `name` 时使用本机名。由管理员或部署系统为每台新设备签发短期、一次性的普通设备预授权密钥。已有 `tag:ainet-manager` 的管理端会按网络可见性发现它，无需额外配对。
+
+```json
+{"control":"https://headscale.example.org","name":"workstation-01","authKey":"<设备预授权密钥>"}
+```
+
+**官方 Tailscale** 请省略 `control`，同时提供管理端生成的十分钟一次性配对码。管理端需在线。若注册成功但配对失败，程序会保留设备身份并返回非零退出码，正常启动后可用新配对码补配。
+
+```json
+{"authKey":"<设备认证密钥>","pairCode":"<管理端组网IP/配对码>"}
+```
+
+自动入网不会覆盖既有配置，不保存注册密钥和配对码，不给设备分配管理标签，不开启 SSH、桌面或 Agent 完整执行。请勿把管理 API 密钥、管理端标签或可重复使用的长期凭证装进安装包。若控制服务器要求审批，仍需按其策略批准设备。注册和等待配对总计限时两分钟。
+
 ### ② 管理端授权与日常使用
 
 - **自建 Headscale**：设备注册一次即可。管理员用 `headscale nodes list` 核对管理端 ID 后为其分配 `tag:ainet-manager`（如 `headscale nodes tag -i <管理端ID> -t tag:ainet-manager`，并在策略中放行所需端口）。管理端会自动列出可见的非管理节点，只读检查使用组网 TCP `17810`。
@@ -73,6 +97,25 @@ curl -fsSL https://raw.githubusercontent.com/Phrolova0515/ai-net-gateway/main/in
 - **一键更新**：点击顶栏版本号即可检查 GitHub 最新正式版，自动校验 Ed25519 签名与 SHA-256 后安全替换，重启生效。
 
 ---
+
+## 远程桌面（预览）
+
+AI Net 负责组网、授权和转发，独立运行的 Sunshine 和 Moonlight 负责桌面画面及键鼠。两端都要使用带远程桌面功能的 AI Net。当前仅支持内置组网、单路会话和 Sunshine 默认端口。
+
+1. **被控电脑**安装并启动 [Sunshine](https://github.com/SunshineStream/Sunshine/releases)，完成初始化，保留名为 `Desktop` 的桌面应用，允许键鼠输入。AI Net 选择「设备端」，勾选「允许已授权的管理端通过 Sunshine 查看桌面和控制键鼠」。已配置的设备可从「切换模式」重新选择设备端。命令行启动可在 `-mode device` 后加 `-desktop`。
+2. **控制电脑**安装 [Moonlight Qt](https://github.com/moonlight-stream/moonlight-qt/releases)（参数按 v6.2.0 核对）。默认从标准安装位置和 PATH 查找，非标准安装可在启动 AI Net 前设置环境变量 `AINET_MOONLIGHT` 为可执行文件的绝对路径。
+3. **连接**时，在 AI Net 选中设备，如尚未授权，先选择「授权只读」或「授权完整执行」，再点「首次配对」。到被控电脑本机的 [Sunshine 管理页](https://localhost:47990/) 输入 Moonlight 窗口显示的 PIN。配对完成后关闭配对窗口，点击「连接桌面」。若已配对，直接连接。
+4. **结束**时关闭 Moonlight 或从任一端断开桌面通道。Agent 命令、文件操作和端口转发可与桌面并行，断开桌面不影响任务。仅在需要暂停 Agent 时点击「人工接管」，点击「交还控制」恢复 Agent，桌面保持连接。撤销设备授权会同时断开桌面和任务。若想长期关闭此功能，请在被控端取消勾选。解除 AI Net 配对不会清除 Sunshine 自己保存的客户端，请按需在 Sunshine 中移除。Agent 令牌不能启动、配对或结束桌面。
+
+**从设备端连接管理端**　双方升级后，在管理端「切换模式」里重新选择管理端，勾选「允许指定设备控制本机桌面」，启动 Sunshine，再在设备详情里允许指定设备连接。一次只允许一台，撤回授权或重启管理端后失效。在设备端勾选「允许从本机连接管理端桌面」（命令行 `-desktop-control`），从设备面板选择目标管理端，按上述步骤用 Moonlight 配对、连接。两个方向各自配对，同一时间只能有一个桌面会话，设备端无法通过该功能发起 Agent 任务。
+
+**排查连接**　被控端须同时开启 AI Net 桌面开关（命令行 `-desktop`）并运行 Sunshine。Windows 便携版 Sunshine 关闭控制台会停止服务，建议用托盘方式运行。双方都开启被控时，Sunshine 请使用 IPv4 回环地址 `127.0.0.1`，AI Net 为本机 Moonlight 使用 IPv6 回环地址 `::1`，避免占用相同端口。
+
+组网策略需允许控制端到被控端的 **TCP 和 UDP 17812**，无需映射公网端口。控制端仅在会话期间监听本机回环地址 的 GameStream 端口（TCP 47984、47989、48010，UDP 47998、47999、48000、48002、48010）。桥接不转发 Sunshine 管理页。Sunshine 自身的局域网访问由其配置和本机防火墙控制。
+
+**画质调节**建议先让被控屏幕和串流分辨率一致。默认 1440p 60 FPS、35 Mbps，可改为 1080p 60 FPS、20 Mbps。请求 1440p 不会自动改变被控电脑的显示设置。文字边缘模糊时，可在两端支持的情况下试用 4:4:4。画面卡顿时先看链路是否直连，再降低码率。最终分辨率、帧率和色彩格式以串流实际协商及两端性能为准。
+
+**如何核对 60 FPS**　Moonlight 的 60 FPS 是请求值。Sunshine v2026.914.233613 默认把最低帧率设为请求值的一半，桌面变化较少时可能只发送约 30 帧。需要测持续输出时，可在 Sunshine 的配置中临时设置 `minimum_fps_target = 60`，重启 Sunshine 后用 Moonlight 的性能统计查看接收和渲染帧率。提高最低帧率会增加资源消耗，也不会让静态桌面产生新的画面细节。
 
 ## 接入 AI Agent（可选）
 

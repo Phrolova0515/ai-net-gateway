@@ -6,7 +6,15 @@ export const routes = {
   unavailable: '无法测量',
   unknown: '路径未知',
 }
+export interface StreamOptions {
+  height: number
+  bitrate: number
+  codec: 'auto' | 'H.264' | 'HEVC'
+  yuv444: boolean
+}
 export interface Device {
+  desktop?: 'desktop-pair' | 'desktop-start'
+  desktopError?: string
   id: string
   name: string
   ip: string
