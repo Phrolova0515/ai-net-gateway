@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -36,13 +37,13 @@ func TestDesktopPermissionsAndOptions(t *testing.T) {
 	if err := g.startDesktop(t.Context(), "win", "desktop-pair", streamOptions{}); err == nil || !strings.Contains(err.Error(), "授权") {
 		t.Fatal(err)
 	}
-	o := streamOptions{Height: 1440, Bitrate: 35, Codec: "HEVC", YUV444: true}
-	args, err := o.args("desktop-start")
+	o := streamOptions{Height: 1440, Bitrate: 35, Codec: "HEVC"}
+	args, err := o.args("desktop-start", displaySize{})
 	if err != nil || !slices.Equal(args, strings.Fields("stream 127.0.0.1 Desktop --1440 --fps 60 --bitrate 35000 --video-codec HEVC --absolute-mouse --packet-size 1152 --yuv444")) {
 		t.Fatal(args, err)
 	}
 	o.Codec = "--help"
-	if _, err := o.args("desktop-start"); err == nil {
+	if _, err := o.args("desktop-start", displaySize{}); err == nil {
 		t.Fatal("arbitrary option accepted")
 	}
 }
@@ -116,6 +117,11 @@ func desktopFixture(t *testing.T, reverse bool) (context.Context, *link, *link, 
 			}
 		}()
 	}
+	// Use isolated client ports so a real Moonlight session can keep running.
+	m.desktop.clientPorts = testClientPorts(t, m.clientAddress())
+	for _, l := range []*link{m, b} {
+		l.desktop.display = func(context.Context) displaySize { return displaySize{1920, 1080} }
+	}
 	ln, err := b.mesh.listen(desktopPort)
 	if err != nil {
 		t.Fatal(err)
@@ -123,6 +129,28 @@ func desktopFixture(t *testing.T, reverse bool) (context.Context, *link, *link, 
 	t.Cleanup(func() { ln.Close() })
 	go b.serveDesktop(ln, ports)
 	return ctx, m, b, peers[0]
+}
+
+func testClientPorts(t *testing.T, host string) desktopPorts {
+	t.Helper()
+	var ports desktopPorts
+	for i := range ports.tcp {
+		ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		ports.tcp[i] = ln.Addr().(*net.TCPAddr).Port
+	}
+	for i := range ports.udp {
+		pc, err := net.ListenPacket("udp", net.JoinHostPort(host, "0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		ports.udp[i] = pc.LocalAddr().(*net.UDPAddr).Port
+	}
+	return ports
 }
 
 func TestDesktopDisabledDiagnostic(t *testing.T) {
@@ -158,7 +186,7 @@ func TestDesktopBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeBridge()
-	for network, ports := range map[string][]int{"tcp4": gameStream.tcp[:], "udp4": gameStream.udp[:]} {
+	for network, ports := range map[string][]int{"tcp4": m.desktop.clientPorts.tcp[:], "udp4": m.desktop.clientPorts.udp[:]} {
 		for _, port := range ports {
 			c, err := net.DialTimeout(network, loopback(port), time.Second)
 			if err != nil {
@@ -283,7 +311,7 @@ exec sleep 30
 		t.Fatal(err)
 	}
 	defer end("done", "")
-	if err := g.startDesktop(ctx, peer.ID, "desktop-start", streamOptions{Height: 1080, Bitrate: 20, Codec: "auto"}); err != nil {
+	if err := g.startDesktop(ctx, peer.ID, "desktop-start", streamOptions{Native: true, Bitrate: 500, Codec: "HEVC", Stats: true}); err != nil {
 		t.Fatal(err)
 	}
 	defer g.stopDesktop(peer.ID)
@@ -291,7 +319,7 @@ exec sleep 30
 	for {
 		data, _ := os.ReadFile(args)
 		if len(data) > 0 {
-			if !strings.HasPrefix(string(data), "stream 127.0.0.1 Desktop --1080 --fps 60 --bitrate 20000 ") {
+			if strings.TrimSpace(string(data)) != "stream 127.0.0.1 Desktop --resolution 1920x1080 --display-mode borderless --no-game-optimization --fps 60 --bitrate 500000 --video-codec HEVC --absolute-mouse --packet-size 1152 --yuv444 --performance-overlay" {
 				t.Fatal(string(data))
 			}
 			break
@@ -357,7 +385,7 @@ exec sleep 30
 	if g.isBusy() {
 		t.Fatal("stale reservation after desktop and Agent exited")
 	}
-	for _, port := range gameStream.tcp {
+	for _, port := range m.desktop.clientPorts.tcp {
 		ln, err := net.Listen("tcp4", loopback(port))
 		if err != nil {
 			t.Fatal(err)
@@ -411,9 +439,9 @@ func TestReverseDesktop(t *testing.T) {
 		t.Fatal("switched while receiving")
 	}
 	for _, network := range []string{"tcp6", "udp6"} {
-		addr := "[::1]:47989"
+		addr := fmt.Sprintf("[::1]:%d", device.desktop.clientPorts.tcp[1])
 		if network == "udp6" {
-			addr = "[::1]:47998"
+			addr = fmt.Sprintf("[::1]:%d", device.desktop.clientPorts.udp[0])
 		}
 		c, err := net.DialTimeout(network, addr, time.Second)
 		if err != nil {
@@ -441,5 +469,74 @@ func TestReverseDesktop(t *testing.T) {
 	}
 	if _, err := controller.setup(ctx, q); err == nil {
 		t.Fatal("permission not revoked")
+	}
+}
+
+func TestStreamLimitsAndChroma(t *testing.T) {
+	for _, rate := range []int{-10, 0, 9, 10, 100, 150, 500, 501, 10000} {
+		opts := streamOptions{Height: 1080, Codec: "auto", Bitrate: rate}
+		args, err := opts.args("desktop-start", displaySize{})
+		if rate < 10 || rate > 500 {
+			if err == nil {
+				t.Fatal("invalid rate", rate)
+			}
+			continue
+		}
+		if err != nil || !slices.Contains(args, "--yuv444") || !slices.Contains(args, "--1080") || !slices.Contains(args, fmt.Sprint(rate*1000)) {
+			t.Fatal(rate, args, err)
+		}
+		off := false
+		opts.YUV444 = &off
+		args, err = opts.args("desktop-start", displaySize{})
+		if err != nil || !slices.Contains(args, "--no-yuv444") || slices.Contains(args, "--yuv444") {
+			t.Fatal(rate, args, err)
+		}
+	}
+	opts := streamOptions{Native: true, Codec: "HEVC", Bitrate: 150}
+	if _, err := opts.args("desktop-start", displaySize{}); err == nil {
+		t.Fatal("unavailable screen accepted")
+	}
+	if args, err := opts.args("desktop-pair", displaySize{}); err != nil || len(args) != 2 {
+		t.Fatal(args, err)
+	}
+	for _, size := range []displaySize{{2560, 1440}, {3440, 1440}, {3840, 2160}, {1920, 1200}} {
+		args, err := opts.args("desktop-start", size)
+		if err != nil || !slices.Contains(args, size.String()) || !slices.Contains(args, "borderless") {
+			t.Fatal(args, err)
+		}
+	}
+}
+
+func TestNativeDisplayMismatch(t *testing.T) {
+	ctx, m, _, peer := desktopFixture(t, false)
+	s := newDesktopSession(ctx, peer)
+	defer s.cancel()
+	s.native = displaySize{2560, 1440}
+	closeBridge, err := m.openDesktop(s)
+	if err == nil {
+		closeBridge()
+		t.Fatal("scaled a mismatched screen")
+	}
+	if !strings.Contains(err.Error(), "1920x1080") || !strings.Contains(err.Error(), "2560x1440") {
+		t.Fatal(err)
+	}
+}
+
+func TestDesktopDisplayRecord(t *testing.T) {
+	var buf bytes.Buffer
+	for _, size := range []displaySize{{1920, 1080}, {0, 0}, {1921, 1080}, {65536 + 1920, 1080}} {
+		if err := writeDisplay(&buf, size); err != nil {
+			t.Fatal(err)
+		}
+		if reply, _ := buf.ReadByte(); reply != desktopDisplayReply {
+			t.Fatal(reply)
+		}
+		err := checkDisplay(&buf, displaySize{1920, 1080})
+		if (err == nil) != (size.width == 1920) {
+			t.Fatal(size, err)
+		}
+	}
+	if err := checkDisplay(&buf, displaySize{1920, 1080}); err == nil {
+		t.Fatal("truncated dimensions")
 	}
 }

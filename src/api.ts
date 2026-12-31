@@ -11,6 +11,8 @@ export interface StreamOptions {
   bitrate: number
   codec: 'auto' | 'H.264' | 'HEVC'
   yuv444: boolean
+  native: boolean
+  stats: boolean
 }
 export interface Device {
   desktop?: 'desktop-pair' | 'desktop-start'

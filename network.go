@@ -233,6 +233,7 @@ type link struct {
 
 func newLink(p profile, m *tailnet, path string, gate workGate) (*link, error) {
 	l := &link{
+		desktop:   desktopHost{clientPorts: gameStream, display: primaryDisplay},
 		gate:      gate,
 		profile:   p,
 		mesh:      m,

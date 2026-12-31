@@ -33,6 +33,8 @@ type desktopPorts struct {
 var gameStream = desktopPorts{tcp: [3]int{47984, 47989, 48010}, udp: [5]int{47998, 47999, 48000, 48002, 48010}}
 
 type desktopHost struct {
+	clientPorts             desktopPorts
+	display                 func(context.Context) displaySize
 	mu                      sync.Mutex
 	listener                net.Listener
 	active                  *desktopSession
@@ -70,6 +72,7 @@ func (l *link) clientAddress() string {
 }
 
 type desktopSession struct {
+	native displaySize
 	ctx    context.Context
 	cancel context.CancelFunc
 	peer   Device
@@ -171,6 +174,11 @@ func (l *link) acceptDesktop(conn net.Conn, ports desktopPorts) {
 		return
 	}
 	probe.Close()
+	if hdr[1+len(desktopHello)] == desktopRequestDisplay {
+		if err := writeDisplay(conn, host.display(ctx)); err != nil {
+			return
+		}
+	}
 	udp, err := l.desktopPackets(s, ports, false)
 	if err != nil {
 		conn.Write([]byte{3})
@@ -271,11 +279,25 @@ func (l *link) openDesktop(s *desktopSession) (func(), error) {
 	conn.SetDeadline(deadline)
 	var hdr [desktopHeader]byte
 	copy(hdr[1:], desktopHello)
+	native := s.native.valid()
+	if native {
+		hdr[1+len(desktopHello)] = desktopRequestDisplay
+	}
 	if _, err := conn.Write(hdr[:]); err != nil {
 		return nil, err
 	}
 	if _, err := io.ReadFull(conn, hdr[:1]); err != nil {
 		return nil, errors.New("对端拒绝连接，请检查授权和版本")
+	}
+	if native && hdr[0] == desktopDisplayReply {
+		if err := checkDisplay(conn, s.native); err != nil {
+			return nil, err
+		}
+		if _, err := io.ReadFull(conn, hdr[:1]); err != nil {
+			return nil, err
+		}
+	} else if native && hdr[0] == 0 {
+		return nil, errors.New("对端不支持原生 1:1，请升级对端 AI Net 或选择固定分辨率")
 	}
 	switch hdr[0] {
 	case 1:
@@ -291,14 +313,14 @@ func (l *link) openDesktop(s *desktopSession) (func(), error) {
 	if _, err := io.ReadFull(conn, s.nonce[:]); err != nil {
 		return nil, err
 	}
-	for _, port := range gameStream.tcp {
+	for _, port := range l.desktop.clientPorts.tcp {
 		ln, err := net.Listen("tcp", net.JoinHostPort(l.clientAddress(), fmt.Sprint(port)))
 		if err != nil {
 			return nil, fmt.Errorf("本机 TCP %d 已占用，请检查 Sunshine 是否在本机运行", port)
 		}
 		listeners = append(listeners, ln)
 	}
-	udp, err = l.desktopPackets(s, gameStream, true)
+	udp, err = l.desktopPackets(s, l.desktop.clientPorts, true)
 	if err != nil {
 		return nil, err
 	}

@@ -14,24 +14,38 @@ type streamOptions struct {
 	Height  int    `json:"height"`
 	Bitrate int    `json:"bitrate"`
 	Codec   string `json:"codec"`
-	YUV444  bool   `json:"yuv444"`
+	YUV444  *bool  `json:"yuv444,omitempty"`
+	Native  bool   `json:"native,omitempty"`
+	Stats   bool   `json:"stats,omitempty"`
 }
 
-func (o streamOptions) args(action string) ([]string, error) {
+func (o streamOptions) args(action string, local displaySize) ([]string, error) {
 	if action == "desktop-pair" {
 		return []string{"pair", "127.0.0.1"}, nil
 	}
-	if action != "desktop-start" || (o.Height != 1080 && o.Height != 1440) || o.Bitrate < 10 || o.Bitrate > 100 ||
+	if action != "desktop-start" || (!o.Native && o.Height != 1080 && o.Height != 1440) || o.Bitrate < 10 || o.Bitrate > 500 ||
 		(o.Codec != "auto" && o.Codec != "H.264" && o.Codec != "HEVC") {
-		return nil, errors.New("请选择 1080p 或 1440p、10–100 Mbps 和支持的编码")
+		return nil, errors.New("请选择原生、1080p 或 1440p、10–500 Mbps 和支持的编码")
 	}
-	chroma := "--no-yuv444"
-	if o.YUV444 {
-		chroma = "--yuv444"
+	args := []string{"stream", "127.0.0.1", "Desktop"}
+	if o.Native {
+		if !local.valid() {
+			return nil, errors.New("无法确认本机主屏的像素尺寸，请选择固定分辨率")
+		}
+		args = append(args, "--resolution", local.String(), "--display-mode", "borderless", "--no-game-optimization")
+	} else {
+		args = append(args, "--"+strconv.Itoa(o.Height))
 	}
-	return []string{"stream", "127.0.0.1", "Desktop", "--" + strconv.Itoa(o.Height), "--fps", "60",
-		"--bitrate", strconv.Itoa(o.Bitrate * 1000), "--video-codec", o.Codec,
-		"--absolute-mouse", "--packet-size", "1152", chroma}, nil
+	chroma := "--yuv444"
+	if o.YUV444 != nil && !*o.YUV444 {
+		chroma = "--no-yuv444"
+	}
+	args = append(args, "--fps", "60", "--bitrate", strconv.Itoa(o.Bitrate*1000), "--video-codec", o.Codec,
+		"--absolute-mouse", "--packet-size", "1152", chroma)
+	if o.Stats {
+		args = append(args, "--performance-overlay")
+	}
+	return args, nil
 }
 
 func moonlightPath() (string, error) {
@@ -69,10 +83,6 @@ func moonlightPath() (string, error) {
 // The owner desktop has its own lifetime. Only one bridge can bind the local
 // GameStream ports, but it never reserves an Agent task or SSH slot.
 func (g *gateway) startDesktop(ctx context.Context, id, action string, opts streamOptions) error {
-	args, err := opts.args(action)
-	if err != nil {
-		return err
-	}
 	l := g.desktopLink
 	if l == nil {
 		return errors.New("远程桌面需要内置组网管理端")
@@ -98,7 +108,7 @@ func (g *gateway) startDesktop(ctx context.Context, id, action string, opts stre
 		g.desktopMode, g.desktopError = "", msg
 		g.mu.Unlock()
 	}
-	return l.launchDesktop(ctx, s, action, args, finish)
+	return l.launchDesktop(ctx, s, action, opts, finish)
 }
 
 // Device owners only get a desktop client. No Agent gateway or execution
@@ -117,10 +127,6 @@ func (l *link) controlDesktop(ctx context.Context, q edit) error {
 		h.outgoing.cancel()
 		return nil
 	}
-	args, err := q.Stream.args(q.Action)
-	if err != nil {
-		return err
-	}
 	_, peers, err := l.list(ctx)
 	if err != nil {
 		return err
@@ -128,13 +134,13 @@ func (l *link) controlDesktop(ctx context.Context, q edit) error {
 	for _, d := range peers {
 		if d.ID == q.ID && d.Online {
 			s := newDesktopSession(l.ctx, d)
-			return l.launchDesktop(ctx, s, q.Action, args, func(string) { s.cancel() })
+			return l.launchDesktop(ctx, s, q.Action, q.Stream, func(string) { s.cancel() })
 		}
 	}
 	return errors.New("请选择在线且已授权的管理端")
 }
 
-func (l *link) launchDesktop(ctx context.Context, s *desktopSession, action string, args []string, done func(string)) error {
+func (l *link) launchDesktop(ctx context.Context, s *desktopSession, action string, opts streamOptions, done func(string)) error {
 	h := &l.desktop
 	h.mu.Lock()
 	if h.outgoing != nil || h.active != nil {
@@ -150,13 +156,20 @@ func (l *link) launchDesktop(ctx context.Context, s *desktopSession, action stri
 		h.mu.Unlock()
 		done(msg)
 	}
-	args[1] = l.clientAddress()
 	started := false
 	defer func() {
 		if !started {
 			finish("")
 		}
 	}()
+	if action == "desktop-start" && opts.Native {
+		s.native = h.display(ctx)
+	}
+	args, err := opts.args(action, s.native)
+	if err != nil {
+		return err
+	}
+	args[1] = l.clientAddress()
 	bin, err := moonlightPath()
 	if err != nil {
 		return err
