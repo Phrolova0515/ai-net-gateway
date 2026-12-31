@@ -17,6 +17,57 @@ import (
 	"testing"
 )
 
+func TestOfficialReleaseKey(t *testing.T) {
+	// Signed SHA256SUMS.txt from the previously shipped official release.
+	const signed = `Phrolova0515/ai-net-gateway
+v0.4.0
+384ff51a1e44fa2740bfcf82fbc50949a5d4a4d065e004c69b5727989fea5bba  ainet.exe
+f49d44788cbe7328d40cde420a1c1e7a5a2f08681456b4a79086d0a1e50e3697  ainet-linux-amd64
+926d5ef6de245d365e4d8b50beeb9c90dc0c909ed7100009f275c3a17009b209  ainet-linux-arm64
+c55c02b385407980fe645f81c8e5800474134d969e88b77b71bd37f7eebf3498  AI-Net-macOS-arm64.zip
+`
+	sig, err := base64.StdEncoding.DecodeString("pAUB/6kfF158Jw+tv/bpC6Gkvb0qzNUZmiYHDSExc0ScvcM+7xNR3N41WjXUTFnT+8jsmGwZ+z2BxJPBJobVAQ==")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := updateKey(officialRepo, "")
+	if len(key) != ed25519.PublicKeySize || !ed25519.Verify(key, []byte(signed), sig) {
+		t.Fatal("preview key did not verify the official v0.4.0 signature")
+	}
+	if releaseRepo == officialRepo && !key.Equal(releaseUpdater().publicKey) {
+		t.Fatal("build key differs from the official update key")
+	}
+	if updateKey("owner/fork", "") != nil || updateKey(officialRepo, "malformed") != nil {
+		t.Fatal("unexpected fallback to official trust")
+	}
+}
+
+func TestPreviewUpdateEligibility(t *testing.T) {
+	for _, platform := range []struct{ osName, arch, version string }{
+		{"darwin", "arm64", "v0.4.0-desktop.2"}, {"windows", "amd64", "v0.4.0-desktop.1"},
+	} {
+		rel := githubRelease{TagName: "v0.5.0", Assets: []releaseAsset{
+			{Name: releaseAssetName(platform.osName, platform.arch), BrowserDownloadURL: "https://github.com/bin"},
+			{Name: checksumAssetName, BrowserDownloadURL: "https://github.com/sums"},
+			{Name: signatureAssetName, BrowserDownloadURL: "https://github.com/sig"},
+		}}
+		check := func(key ed25519.PublicKey) updateInfo {
+			return buildUpdateInfo(rel, platform.version, officialRepo, platform.osName, platform.arch, key)
+		}
+		key := updateKey(officialRepo, "")
+		if r := check(key); !r.CanInstall || r.Selection == "" {
+			t.Fatal(platform, r)
+		}
+		if r := check(nil); r.CanInstall || r.Selection != "" || !strings.Contains(r.Message, "公钥") {
+			t.Fatal(platform, r)
+		}
+		rel.Assets = rel.Assets[:2]
+		if r := check(key); r.CanInstall || r.Selection != "" || !strings.Contains(r.Message, signatureAssetName) {
+			t.Fatal(platform, r)
+		}
+	}
+}
+
 func TestVersionCompare(t *testing.T) {
 	cases := []struct {
 		cur, lat string

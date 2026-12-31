@@ -58,13 +58,6 @@ jobs:
           go-version-file: go.mod
           check-latest: true
 
-      - name: Test and vet
-        run: |
-          set -euo pipefail
-          tags=ts_omit_logtail,ts_omit_netlog,ts_omit_desktop_sessions
-          go test -race -tags "$tags" ./...
-          go vet -tags "$tags" ./...
-
       - name: Derive update verification key
         id: signing
         env:
@@ -72,8 +65,8 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "$KEY" ]]; then
-            echo "::warning::AI_NET_SIGNING_KEY is unset. This release only supports manual downloads."
-            exit 0
+            echo "::error::AI_NET_SIGNING_KEY is required to publish verifiable updates."
+            exit 1
           fi
           node <<'JS'
           const { createPublicKey } = require('node:crypto')
@@ -82,6 +75,18 @@ jobs:
           const der = key.export({format:'der', type:'spki'})
           require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, 'public=' + der.toString('base64') + '\n')
           JS
+
+      - name: Test and vet
+        env:
+          PUBLIC_KEY: ${{ steps.signing.outputs.public }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tags=ts_omit_logtail,ts_omit_netlog,ts_omit_desktop_sessions
+          test -n "$PUBLIC_KEY"
+          # Under go test the package under test is linked by its import path.
+          go test -race -tags "$tags" -ldflags "-X ainet.releaseRepo=$REPO -X ainet.releasePublicKey=$PUBLIC_KEY" ./...
+          go vet -tags "$tags" ./...
 
       - name: Check Apple Developer ID signing credentials
         id: apple
@@ -271,8 +276,8 @@ jobs:
           go vet -tags "$tags" ./...
 
   publish-release:
-    needs: [build-core, package-macos]
-    if: always() && needs.build-core.result == 'success' && (needs.package-macos.result == 'success' || needs.package-macos.result == 'skipped')
+    needs: [build-core, package-macos, test-macos]
+    if: always() && needs.build-core.result == 'success' && (needs.package-macos.result == 'success' || needs.test-macos.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -327,7 +332,6 @@ jobs:
           fi
 
       - name: Sign checksums for the selected repository and tag
-        if: needs.build-core.outputs.public_key != ''
         env:
           KEY: ${{ secrets.AI_NET_SIGNING_KEY }}
           TAG: ${{ needs.build-core.outputs.tag }}
@@ -352,9 +356,11 @@ jobs:
           tag_name: ${{ needs.build-core.outputs.tag }}
           body_path: release-notes.md
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             bin/ainet.exe
             bin/ainet-linux-amd64
             bin/ainet-linux-arm64
             bin/AI-Net-macOS-arm64.zip
-            bin/SHA256SUMS.txt*
+            bin/SHA256SUMS.txt
+            bin/SHA256SUMS.txt.sig

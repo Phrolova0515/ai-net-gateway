@@ -24,9 +24,16 @@ import (
 	"golang.org/x/mod/semver"
 )
 
+// Pin the existing official update key for builds made without release
+// ldflags, including desktop previews. Never learn trust from a download.
+const (
+	officialRepo       = "Phrolova0515/ai-net-gateway"
+	officialReleaseKey = "MCowBQYDK2VwAyEArwbctRGf05GImqWkvrnBMgKgwTSWyq3aW/t+B+psITg="
+)
+
 var (
 	appVersion       = "dev"
-	releaseRepo      = "Phrolova0515/ai-net-gateway"
+	releaseRepo      = officialRepo
 	releaseAPI       = "https://api.github.com"
 	releasePublicKey string
 )
@@ -232,8 +239,10 @@ func buildUpdateInfo(rel githubRelease, current, repo, goos, goarch string, key 
 		info.Message = "没有可安装的新版。"
 	case name == "" || info.binaryURL == "" || info.checksumsURL == "":
 		info.Message = "缺少适用的安装包或校验文件，请前往 GitHub 手动下载。"
-	case len(key) != ed25519.PublicKeySize || info.signatureURL == "":
-		info.Message = "缺少可信发布公钥或签名，请前往 GitHub 手动下载。"
+	case len(key) != ed25519.PublicKeySize:
+		info.Message = "当前客户端未内置有效的发布公钥，请从官方发布页手动安装一次带公钥的版本。"
+	case info.signatureURL == "":
+		info.Message = "新版缺少 SHA256SUMS.txt.sig 发布签名，已暂停安装。请等待发布者补齐签名。"
 	default:
 		// Pin the exact release and asset revisions displayed by the console.
 		data, _ := json.Marshal([]any{repo, rel.ID, rel.TagName, bin, sum, sig})
@@ -250,8 +259,15 @@ type updater struct {
 	checkHost                        func(string) bool
 }
 
+func updateKey(repo, encoded string) ed25519.PublicKey {
+	if encoded == "" && repo == officialRepo {
+		encoded = officialReleaseKey
+	}
+	return trustedKey(encoded)
+}
+
 func releaseUpdater() updater {
-	return updater{releaseAPI, releaseRepo, appVersion, runtime.GOOS, runtime.GOARCH, trustedKey(releasePublicKey), allowedReleaseURL}
+	return updater{releaseAPI, releaseRepo, appVersion, runtime.GOOS, runtime.GOARCH, updateKey(releaseRepo, releasePublicKey), allowedReleaseURL}
 }
 
 func (u updater) check(ctx context.Context) (updateInfo, error) {
