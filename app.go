@@ -37,22 +37,23 @@ type application struct {
 type setup struct {
 	profile
 	networkInfo
-	DefaultName    string    `json:"defaultName"`
-	Version        string    `json:"version"`
-	Repo           string    `json:"repo"`
-	UpdateGuard    bool      `json:"updateGuard,omitempty"`
-	Busy           bool      `json:"busy,omitempty"`
-	ConfirmStartup bool      `json:"confirmStartup,omitempty"`
-	Paired         []Device  `json:"paired"`
-	ManagerQuality *quality  `json:"managerQuality,omitempty"`
-	SSHService     string    `json:"sshService,omitempty"`
-	Code           string    `json:"code,omitempty"`
-	Mac            *macTools `json:"mac,omitempty"`
-	DesktopPeer    string    `json:"desktopPeer,omitempty"`
-	DesktopPermit  string    `json:"desktopPermit,omitempty"`
-	DesktopTarget  string    `json:"desktopTarget,omitempty"`
-	DesktopMode    string    `json:"desktopMode,omitempty"`
-	DesktopError   string    `json:"desktopError,omitempty"`
+	DefaultName    string        `json:"defaultName"`
+	Version        string        `json:"version"`
+	Repo           string        `json:"repo"`
+	UpdateGuard    bool          `json:"updateGuard,omitempty"`
+	Busy           bool          `json:"busy,omitempty"`
+	ConfirmStartup bool          `json:"confirmStartup,omitempty"`
+	Paired         []Device      `json:"paired"`
+	ManagerQuality *quality      `json:"managerQuality,omitempty"`
+	SSHService     string        `json:"sshService,omitempty"`
+	Code           string        `json:"code,omitempty"`
+	Mac            *macTools     `json:"mac,omitempty"`
+	DesktopPeer    string        `json:"desktopPeer,omitempty"`
+	DesktopPermit  string        `json:"desktopPermit,omitempty"`
+	DesktopTarget  string        `json:"desktopTarget,omitempty"`
+	DesktopMode    string        `json:"desktopMode,omitempty"`
+	DesktopError   string        `json:"desktopError,omitempty"`
+	DesktopHealth  *streamHealth `json:"desktopHealth,omitempty"`
 }
 type edit struct {
 	profile
@@ -330,6 +331,9 @@ func (a *application) setup(ctx context.Context, q edit) (setup, error) {
 	}
 	l.desktop.mu.Lock()
 	result.DesktopPermit = l.desktop.permitted
+	if l.desktop.outgoing != nil {
+		result.DesktopHealth = l.desktop.outgoing.health.Load()
+	}
 	result.DesktopTarget, result.DesktopMode, result.DesktopError = l.desktop.target, l.desktop.mode, l.desktop.lastError
 	if s := l.desktop.active; s != nil && s.ctx.Err() == nil {
 		result.DesktopPeer = s.peer.IP

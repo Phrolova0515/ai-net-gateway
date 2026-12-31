@@ -7,6 +7,10 @@ export const routes = {
   unknown: '路径未知',
 }
 export interface StreamOptions {
+  adaptive: boolean
+  lowLatency: boolean
+  systemKeys: 'inherit' | 'fullscreen' | 'never'
+  relay?: boolean
   height: number
   bitrate: number
   codec: 'auto' | 'H.264' | 'HEVC'
@@ -17,6 +21,15 @@ export interface StreamOptions {
 export interface Device {
   desktop?: 'desktop-pair' | 'desktop-start'
   desktopError?: string
+  desktopHealth?: {
+    rate: number
+    rtt: number
+    videoMbps: number
+    sequenced: boolean
+    lost: number
+    unstable: boolean
+    next: number
+  }
   id: string
   name: string
   ip: string

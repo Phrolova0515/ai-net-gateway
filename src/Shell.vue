@@ -25,6 +25,7 @@ import {
 } from '@lucide/vue'
 import App from './App.vue'
 import RemoteDesktop from './RemoteDesktop.vue'
+import InputCheck from './InputCheck.vue'
 import BrandMark from './BrandMark.vue'
 import { latency, post, routes, type Device, type StreamOptions, type UpdateInfo } from './api'
 import { theme, toggleTheme } from './theme'
@@ -56,6 +57,7 @@ type Setup = {
   desktopTarget?: string
   desktopMode?: Device['desktop']
   desktopError?: string
+  desktopHealth?: Device['desktopHealth']
   stage: string
   login: string
   ip: string
@@ -91,6 +93,7 @@ const targetManager = computed(() => {
   return {
     ...manager,
     desktop: state.desktopMode,
+    desktopHealth: state.desktopHealth,
     desktopError: state.desktopTarget === manager.id ? state.desktopError : undefined,
     quality: manager.id === state.paired[0]?.id ? state.managerQuality : undefined,
   }
@@ -374,6 +377,7 @@ onUnmounted(() => clearInterval(timer))
       <template #receive="{ device }">
         <div v-if="data?.desktop" class="prop-row">
           <span>本机桌面</span>
+          <InputCheck v-if="data.desktopPeer && data.desktopPermit === device.id" />
           <button v-if="data.desktopPermit === device.id" class="link" :disabled="pending" @click="update('disconnect-desktop')">
             {{ data.desktopPeer ? '断开并撤回授权' : '已允许这台设备 · 撤回' }}
           </button>
@@ -561,6 +565,7 @@ onUnmounted(() => clearInterval(timer))
             <span v-if="!data.desktop" class="pill muted-pill">未允许</span>
             <div v-else class="ssh-test">
               <span class="prop-val">{{ data.desktopPeer ? '通道已打开 · ' + data.desktopPeer : '已允许 · 需启动 Sunshine' }}</span>
+              <InputCheck v-if="data.desktopPeer" />
               <button v-if="data.desktopPeer" class="link" :disabled="pending" @click="update('disconnect-desktop')">断开连接</button>
             </div>
           </div>

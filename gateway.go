@@ -30,11 +30,12 @@ func effectiveLevel(a access) string {
 type entry struct {
 	Device
 	access
-	Desktop      string   `json:"desktop,omitempty"`
-	DesktopError string   `json:"desktopError,omitempty"`
-	Busy         bool     `json:"busy"`
-	Supported    bool     `json:"supported"`
-	Quality      *quality `json:"quality,omitempty"`
+	Desktop       string        `json:"desktop,omitempty"`
+	DesktopError  string        `json:"desktopError,omitempty"`
+	DesktopHealth *streamHealth `json:"desktopHealth,omitempty"`
+	Busy          bool          `json:"busy"`
+	Supported     bool          `json:"supported"`
+	Quality       *quality      `json:"quality,omitempty"`
 }
 type job struct {
 	Seq     int       `json:"seq"`
@@ -210,6 +211,9 @@ func (g *gateway) snapshot(agent bool) any {
 		row := entry{Device: d, access: a, Busy: busy, Supported: command(d.OS, "system") != ""}
 		if !agent && d.ID == g.desktopID {
 			row.Desktop, row.DesktopError = g.desktopMode, g.desktopError
+			if g.desktop != nil {
+				row.DesktopHealth = g.desktop.health.Load()
+			}
 		}
 		if q := g.samples[d]; d.Online && q != nil && time.Since(q.Measured) < time.Minute {
 			copyQ := *q

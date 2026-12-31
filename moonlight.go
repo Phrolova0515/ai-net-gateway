@@ -8,15 +8,20 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"time"
 )
 
 type streamOptions struct {
-	Height  int    `json:"height"`
-	Bitrate int    `json:"bitrate"`
-	Codec   string `json:"codec"`
-	YUV444  *bool  `json:"yuv444,omitempty"`
-	Native  bool   `json:"native,omitempty"`
-	Stats   bool   `json:"stats,omitempty"`
+	Adaptive   bool   `json:"adaptive,omitempty"`
+	Relay      bool   `json:"relay,omitempty"`
+	LowLatency bool   `json:"lowLatency,omitempty"`
+	SystemKeys string `json:"systemKeys,omitempty"`
+	Height     int    `json:"height"`
+	Bitrate    int    `json:"bitrate"`
+	Codec      string `json:"codec"`
+	YUV444     *bool  `json:"yuv444,omitempty"`
+	Native     bool   `json:"native,omitempty"`
+	Stats      bool   `json:"stats,omitempty"`
 }
 
 func (o streamOptions) args(action string, local displaySize) ([]string, error) {
@@ -42,6 +47,16 @@ func (o streamOptions) args(action string, local displaySize) ([]string, error) 
 	}
 	args = append(args, "--fps", "60", "--bitrate", strconv.Itoa(o.Bitrate*1000), "--video-codec", o.Codec,
 		"--absolute-mouse", "--packet-size", "1152", chroma)
+	if o.LowLatency {
+		args = append(args, "--no-vsync", "--no-frame-pacing")
+	}
+	switch o.SystemKeys {
+	case "", "inherit":
+	case "fullscreen", "never":
+		args = append(args, "--capture-system-keys", o.SystemKeys)
+	default:
+		return nil, errors.New("请选择有效的系统快捷键模式")
+	}
 	if o.Stats {
 		args = append(args, "--performance-overlay")
 	}
@@ -149,10 +164,17 @@ func (l *link) launchDesktop(ctx context.Context, s *desktopSession, action stri
 		return errors.New("请先断开已有的远程桌面")
 	}
 	h.outgoing, h.target, h.mode, h.lastError = s, s.peer.ID, action, ""
+	previous := 0
+	if h.recent.id == s.peer.ID && h.recent.ip == s.peer.IP && time.Now().Before(h.recent.until) {
+		previous = h.recent.cap
+	}
 	h.mu.Unlock()
 	finish := func(msg string) {
 		h.mu.Lock()
 		h.outgoing, h.mode, h.lastError = nil, "", msg
+		if v := s.health.Load(); v != nil && v.Next < v.Rate {
+			h.recent = recentRate{s.peer.ID, s.peer.IP, v.Next, time.Now().Add(10 * time.Minute)}
+		}
 		h.mu.Unlock()
 		done(msg)
 	}
@@ -162,14 +184,15 @@ func (l *link) launchDesktop(ctx context.Context, s *desktopSession, action stri
 			finish("")
 		}
 	}()
-	if action == "desktop-start" && opts.Native {
+	s.trackVideo = action == "desktop-start"
+	if s.trackVideo && opts.Native {
 		s.native = h.display(ctx)
 	}
 	args, err := opts.args(action, s.native)
 	if err != nil {
 		return err
 	}
-	args[1] = l.clientAddress()
+
 	bin, err := moonlightPath()
 	if err != nil {
 		return err
@@ -180,11 +203,22 @@ func (l *link) launchDesktop(ctx context.Context, s *desktopSession, action stri
 	}
 	stop := context.AfterFunc(ctx, s.cancel)
 	closeBridge, err := l.openDesktop(s)
+	if err == nil && action == "desktop-start" {
+		opts.Bitrate = s.path.beginMonitoring(ctx, opts, previous)
+		args, err = opts.args(action, s.native)
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			closeBridge()
+		}
+	}
 	stop()
 	if err != nil {
 		release()
 		return err
 	}
+	args[1] = l.clientAddress()
 	cmd := exec.CommandContext(s.ctx, bin, args...)
 	if err := cmd.Start(); err != nil {
 		closeBridge()

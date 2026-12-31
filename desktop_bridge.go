@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -41,6 +42,7 @@ type desktopHost struct {
 	permitted               string // manager's temporary, single-device inbound permission
 	outgoing                *desktopSession
 	target, mode, lastError string
+	recent                  recentRate
 }
 
 func (h *desktopHost) busy() bool {
@@ -72,12 +74,15 @@ func (l *link) clientAddress() string {
 }
 
 type desktopSession struct {
-	native displaySize
-	ctx    context.Context
-	cancel context.CancelFunc
-	peer   Device
-	nonce  [desktopNonceSize]byte
-	limit  chan struct{}
+	native     displaySize
+	trackVideo bool
+	path       *desktopPackets
+	health     atomic.Pointer[streamHealth]
+	ctx        context.Context
+	cancel     context.CancelFunc
+	peer       Device
+	nonce      [desktopNonceSize]byte
+	limit      chan struct{}
 }
 
 func newDesktopSession(parent context.Context, peer Device) *desktopSession {
@@ -179,13 +184,18 @@ func (l *link) acceptDesktop(conn net.Conn, ports desktopPorts) {
 			return
 		}
 	}
+	s.trackVideo = hdr[2+len(desktopHello)] == desktopRequestSeq
 	udp, err := l.desktopPackets(s, ports, false)
 	if err != nil {
 		conn.Write([]byte{3})
 		return
 	}
 	defer udp.close()
-	if _, err := conn.Write(append([]byte{0}, s.nonce[:]...)); err != nil {
+	status := byte(0)
+	if s.trackVideo {
+		status = desktopSeqOK
+	}
+	if _, err := conn.Write(append([]byte{status}, s.nonce[:]...)); err != nil {
 		return
 	}
 	s.watch(l, conn, false)
@@ -279,6 +289,9 @@ func (l *link) openDesktop(s *desktopSession) (func(), error) {
 	conn.SetDeadline(deadline)
 	var hdr [desktopHeader]byte
 	copy(hdr[1:], desktopHello)
+	if s.trackVideo {
+		hdr[2+len(desktopHello)] = desktopRequestSeq
+	}
 	native := s.native.valid()
 	if native {
 		hdr[1+len(desktopHello)] = desktopRequestDisplay
@@ -296,7 +309,7 @@ func (l *link) openDesktop(s *desktopSession) (func(), error) {
 		if _, err := io.ReadFull(conn, hdr[:1]); err != nil {
 			return nil, err
 		}
-	} else if native && hdr[0] == 0 {
+	} else if native && (hdr[0] == 0 || hdr[0] == desktopSeqOK) {
 		return nil, errors.New("对端不支持原生 1:1，请升级对端 AI Net 或选择固定分辨率")
 	}
 	switch hdr[0] {
@@ -307,6 +320,11 @@ func (l *link) openDesktop(s *desktopSession) (func(), error) {
 	case 4:
 		return nil, errors.New("请先在管理端允许这台设备连接本机桌面")
 	case 0:
+		s.trackVideo = false // older host
+	case desktopSeqOK:
+		if !s.trackVideo {
+			return nil, errors.New("对端桌面协议不匹配")
+		}
 	default:
 		return nil, errors.New("对端无法建立桌面通道，请检查组网或更新状态")
 	}
@@ -330,6 +348,7 @@ func (l *link) openDesktop(s *desktopSession) (func(), error) {
 	for i, ln := range listeners {
 		go l.forwardDesktop(s, ln, byte(i+1))
 	}
+	s.path = udp
 	go s.watch(l, conn, true)
 	success = true
 	return closeBridge, nil
@@ -379,6 +398,13 @@ type desktopPackets struct {
 	client    [len(gameStream.udp)]atomic.Pointer[net.UDPAddr]
 	initiator bool
 	ready     chan struct{}
+	echo      chan uint32
+	probeID   uint32
+	sequenced atomic.Bool
+
+	videoPackets atomic.Uint64
+	videoBytes   atomic.Uint64
+	lost         atomic.Uint64
 }
 
 func (p *desktopPackets) close() {
@@ -410,7 +436,7 @@ func (l *link) desktopPackets(s *desktopSession, ports desktopPorts, initiator b
 		return nil, fmt.Errorf("组网 UDP 17812 不可用：%w", err)
 	}
 	remote := net.UDPAddrFromAddrPort(ip)
-	p := &desktopPackets{s: s, mesh: pc, initiator: initiator, remote: remote, ready: make(chan struct{}, 1)}
+	p := &desktopPackets{s: s, mesh: pc, initiator: initiator, remote: remote, ready: make(chan struct{}, 1), echo: make(chan uint32, 8)}
 	for i, port := range ports.udp {
 		addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
 		if p.initiator {
@@ -461,8 +487,14 @@ func (p *desktopPackets) toMesh(i int) {
 	var packet [65536]byte
 	packet[0] = byte(i)
 	copy(packet[1:], p.s.nonce[:])
+	offset := desktopHeader
+	var seq uint32
+	if !p.initiator && i == 0 && p.s.trackVideo {
+		packet[0] = desktopVideoSeq
+		offset += 4
+	}
 	for p.s.ctx.Err() == nil {
-		n, addr, err := p.local[i].ReadFromUDP(packet[desktopHeader:])
+		n, addr, err := p.local[i].ReadFromUDP(packet[offset:])
 		if err != nil {
 			return
 		}
@@ -472,13 +504,18 @@ func (p *desktopPackets) toMesh(i int) {
 			}
 			p.client[i].Store(addr)
 		}
-		if _, err := p.mesh.WriteTo(packet[:desktopHeader+n], p.remote); err != nil {
+		if offset > desktopHeader {
+			seq++
+			binary.BigEndian.PutUint32(packet[desktopHeader:], seq)
+		}
+		if _, err := p.mesh.WriteTo(packet[:offset+n], p.remote); err != nil {
 			return
 		}
 	}
 }
 
 func (p *desktopPackets) fromMesh() {
+	window := videoWindow{seen: ^uint64(0)}
 	defer p.s.cancel()
 	var packet [65536]byte
 	for p.s.ctx.Err() == nil {
@@ -490,8 +527,13 @@ func (p *desktopPackets) fromMesh() {
 		if !ok || addr.Port != p.remote.Port || !addr.IP.Equal(p.remote.IP) || n < desktopHeader || !bytes.Equal(packet[1:desktopHeader], p.s.nonce[:]) {
 			continue
 		}
-		if packet[0] == desktopProbe && n == desktopHeader {
-			if p.initiator {
+		if packet[0] == desktopProbe && (n == desktopHeader || (p.s.trackVideo && n == desktopHeader+4)) {
+			if p.initiator && n == desktopHeader+4 {
+				select {
+				case p.echo <- binary.BigEndian.Uint32(packet[desktopHeader:]):
+				default:
+				}
+			} else if p.initiator {
 				select {
 				case p.ready <- struct{}{}:
 				default:
@@ -502,12 +544,25 @@ func (p *desktopPackets) fromMesh() {
 			continue
 		}
 		i := int(packet[0])
+		offset := desktopHeader
+		if i == desktopVideoSeq && p.initiator && p.s.trackVideo && n > desktopHeader+4 {
+			i = 0
+			offset += 4
+			p.sequenced.Store(true)
+			if lost := window.observe(binary.BigEndian.Uint32(packet[desktopHeader:])); lost > 0 {
+				p.lost.Add(lost)
+			}
+		}
 		if i >= len(p.local) || n == desktopHeader {
 			continue
 		}
 		if p.initiator {
+			if i == 0 {
+				p.videoPackets.Add(1)
+				p.videoBytes.Add(uint64(n - offset))
+			}
 			if client := p.client[i].Load(); client != nil {
-				p.local[i].WriteToUDP(packet[desktopHeader:n], client)
+				p.local[i].WriteToUDP(packet[offset:n], client)
 			}
 		} else {
 			p.local[i].Write(packet[desktopHeader:n])
